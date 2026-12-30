@@ -1,0 +1,51 @@
+{
+  "id": "p408-keepalive",
+  "displayName": "408后台无感保活",
+  "version": "1.0.0",
+  "description": "标致408 APP 后台无感入车前台服务",
+  "keywords": [
+    "p408",
+    "keepalive",
+    "foreground-service"
+  ],
+  "repository": "",
+  "engines": {
+    "HBuilderX": "^3.6.11"
+  },
+  "dcloudext": {
+    "type": "uts",
+    "sale": {
+      "regular": {
+        "price": "0.00"
+      },
+      "sourcecode": {
+        "price": "0.00"
+      }
+    },
+    "contact": {
+      "qq": ""
+    },
+    "declaration": {
+      "ads": "",
+      "data": "",
+      "permissions": ""
+    },
+    "npmurl": ""
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": [],
+    "platforms": {
+      "client": {
+        "Vue": {
+          "vue2": "n",
+          "vue3": "y"
+        },
+        "App": {
+          "app-android": "y",
+          "app-ios": "y"
+        }
+      }
+    }
+  }
+}

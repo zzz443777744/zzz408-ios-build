@@ -1,0 +1,3453 @@
+import Service from 'android.app.Service';
+import Intent from 'android.content.Intent';
+import BroadcastReceiver from 'android.content.BroadcastReceiver';
+import IBinder from 'android.os.IBinder';
+import Context from 'android.content.Context';
+import SharedPreferences from 'android.content.SharedPreferences';
+import Bitmap from 'android.graphics.Bitmap';
+import BitmapFactory from 'android.graphics.BitmapFactory';
+import File from 'java.io.File';
+import FileInputStream from 'java.io.FileInputStream';
+import InputStreamReader from 'java.io.InputStreamReader';
+import BufferedReader from 'java.io.BufferedReader';
+import OutputStreamWriter from 'java.io.OutputStreamWriter';
+import BufferedWriter from 'java.io.BufferedWriter';
+import NotificationManager from 'android.app.NotificationManager';
+import NotificationChannel from 'android.app.NotificationChannel';
+import NotificationCompat from 'androidx.core.app.NotificationCompat';
+import PendingIntent from 'android.app.PendingIntent';
+import PowerManager from 'android.os.PowerManager';
+import ServiceInfo from 'android.content.pm.ServiceInfo';
+import AppWidgetProvider from 'android.appwidget.AppWidgetProvider';
+import AppWidgetManager from 'android.appwidget.AppWidgetManager';
+import ComponentName from 'android.content.ComponentName';
+import RemoteViews from 'android.widget.RemoteViews';
+import Color from 'android.graphics.Color';
+import Toast from 'android.widget.Toast';
+import Handler from 'android.os.Handler';
+import Looper from 'android.os.Looper';
+import Build from 'android.os.Build';
+import Socket from 'java.net.Socket';
+import InetSocketAddress from 'java.net.InetSocketAddress';
+import SSLSocket from 'javax.net.ssl.SSLSocket';
+import SSLSocketFactory from 'javax.net.ssl.SSLSocketFactory';
+import SSLParameters from 'javax.net.ssl.SSLParameters';
+import InputStream from 'java.io.InputStream';
+import OutputStream from 'java.io.OutputStream';
+import Thread from 'java.lang.Thread';
+import BluetoothAdapter from 'android.bluetooth.BluetoothAdapter';
+import BluetoothDevice from 'android.bluetooth.BluetoothDevice';
+import BluetoothGatt from 'android.bluetooth.BluetoothGatt';
+import BluetoothGattCallback from 'android.bluetooth.BluetoothGattCallback';
+import BluetoothGattCharacteristic from 'android.bluetooth.BluetoothGattCharacteristic';
+import BluetoothGattDescriptor from 'android.bluetooth.BluetoothGattDescriptor';
+import BluetoothProfile from 'android.bluetooth.BluetoothProfile';
+import BluetoothLeScanner from 'android.bluetooth.le.BluetoothLeScanner';
+import ScanFilter from 'android.bluetooth.le.ScanFilter';
+import ScanSettings from 'android.bluetooth.le.ScanSettings';
+import ScanResult from 'android.bluetooth.le.ScanResult';
+import ScanCallback from 'android.bluetooth.le.ScanCallback';
+import ArrayList from 'java.util.ArrayList';
+import UUID from 'java.util.UUID';
+import System from 'java.lang.System';
+import Exception from 'java.lang.Exception';
+
+let p408KeepAliveRunning = false;
+let p408BgState = "";
+let p408BgToken = "";
+let p408WidgetSending = false;
+let p408WidgetStatusBusy = false;
+let p408WidgetSyncGen = 0;
+let p408WidgetSyncTimer = 0;
+let p408WidgetSyncAttempt = 0;
+let p408BgSendWidgetBle: ((cmd: string) => boolean) | null = null;
+let p408WidgetCarCacheKey = "";
+let p408WidgetCarBitmap: Bitmap | null = null;
+
+const P408_BG_PREFS = "p408_bg";
+const P408_WIDGET_PREFS = "p408_widget";
+const P408_CCC_DESC = "00002902-0000-1000-8000-00805f9b34fb";
+const P408_ACTION_START_PASSIVE = "p408.action.START_PASSIVE";
+const P408_ACTION_STOP_PASSIVE = "p408.action.STOP_PASSIVE";
+const P408_ACTION_KEEP_ALIVE = "p408.action.KEEP_ALIVE";
+const P408_ACTION_SCAN_FOUND = "p408.action.SCAN_FOUND";
+const P408_ACTION_DEVICE_FOUND = "p408.action.DEVICE_FOUND";
+const P408_ACTION_DEVICE_NEAR = "p408.action.DEVICE_NEAR";
+const P408_BG_SCAN_REQUEST = 40803;
+const P408_BG_NEAR_SCAN_REQUEST = 40804;
+const P408_ACTION_WIDGET_CMD = "p408.action.WIDGET_CMD";
+const P408_WIDGET_ACTION_EXTRA = "p408_widget_action";
+const P408_WIDGET_CLICK_HOLD_MS = 3000; // 卡片按键点击后的绿色反馈保持时长
+
+// ==================== 原生后台排障日志 ====================
+// 安卓 10+ 未 root 无法直接抓 logcat，后台无感链路（扫描/连接/认证/触发）写到应用私有文件，
+// 在设置页可一键复制，便于定位“必须打开 APP 才触发”卡在哪一段。
+const P408_BG_LOG_FILE = "p408bg.log";
+let p408BgLogVerChecked = false;
+
+function p408AppVersionName(ctx: Context | null): string {
+  if (ctx == null) return "";
+  try {
+    const pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+    const vn = pi.versionName;
+    return vn != null ? "" + vn : "";
+  } catch (e: Exception) {
+    return "";
+  }
+}
+
+function p408BgLogWithCtx(ctx: Context | null, msg: string): void {
+  try {
+    const d = new Date();
+    let hh = d.getHours().toString();
+    let mm = d.getMinutes().toString();
+    let ss = d.getSeconds().toString();
+    if (hh.length < 2) hh = "0" + hh;
+    if (mm.length < 2) mm = "0" + mm;
+    if (ss.length < 2) ss = "0" + ss;
+    const line = hh + ":" + mm + ":" + ss + " " + msg + "\n";
+    console.log("[P408BG]", msg);
+    if (ctx != null) {
+      try {
+        const ver = p408AppVersionName(ctx);
+        // 安装新版本后自动清空旧版日志并写入版本头，避免把上一版日志误当新版测试结果
+        if (!p408BgLogVerChecked) {
+          p408BgLogVerChecked = true;
+          const prefs = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+          const oldVer = prefs.getString("logVersion", "");
+          if (ver != "" && oldVer != ver) {
+            const fosHead = ctx.openFileOutput(P408_BG_LOG_FILE, Context.MODE_PRIVATE);
+            const oswHead = new OutputStreamWriter(fosHead, "UTF-8");
+            const bwHead = new BufferedWriter(oswHead);
+            bwHead.write("=== P408BG APP " + ver + " ===\n");
+            bwHead.flush();
+            bwHead.close();
+            oswHead.close();
+            fosHead.close();
+            const ed = prefs.edit();
+            ed.putString("logVersion", ver);
+            ed.apply();
+          }
+        }
+        const f = new File(ctx.getFilesDir(), P408_BG_LOG_FILE);
+        const mode = f.exists() && f.length() < 60000 ? Context.MODE_APPEND : Context.MODE_PRIVATE;
+        const fos = ctx.openFileOutput(P408_BG_LOG_FILE, mode);
+        const osw = new OutputStreamWriter(fos, "UTF-8");
+        const bw = new BufferedWriter(osw);
+        bw.write(line);
+        bw.flush();
+        bw.close();
+        osw.close();
+        fos.close();
+      } catch (e: Exception) {}
+    }
+  } catch (e: Exception) {
+    console.log("[P408BG]", msg);
+  }
+}
+
+export function appendP408BgLog(msg: string): void {
+  p408BgLog("JS " + msg);
+}
+
+function p408BgLog(msg: string): void {
+  let ctx: Context | null = null;
+  try { ctx = UTSAndroid.getAppContext(); } catch (e: Exception) {}
+  p408BgLogWithCtx(ctx, msg);
+}
+
+export function getP408BgLog(): string {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const fis = ctx.openFileInput(P408_BG_LOG_FILE);
+    const isr = new InputStreamReader(fis, "UTF-8");
+    const br = new BufferedReader(isr);
+    let out = "";
+    while (true) {
+      const ln = br.readLine();
+      if (ln == null) break;
+      out += ln + "\n";
+    }
+    br.close();
+    isr.close();
+    fis.close();
+    if (out.length > 14000) out = out.substring(out.length - 14000);
+    return out;
+  } catch (e: Exception) {
+    return "";
+  }
+}
+
+export function clearP408BgLog(): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const fos = ctx.openFileOutput(P408_BG_LOG_FILE, Context.MODE_PRIVATE);
+    fos.close();
+  } catch (e: Exception) {}
+}
+
+// ==================== 桌面卡片原生直连 MQTT（不打开 APP） ====================
+// 只实现最小 MQTT 3.1.1 over WSS：CONNECT -> PUBLISH QoS1(cmd) -> 等 PUBACK -> 断开。
+function p408HexByte(n: number): string {
+  const v = ((Math.round(n) % 256) + 256) % 256;
+  const hi = Math.floor(v / 16);
+  const lo = v % 16;
+  const chars = "0123456789abcdef";
+  return chars.substring(hi, hi + 1) + chars.substring(lo, lo + 1);
+}
+
+function p408U16Hex(n: number): string {
+  const v = ((Math.round(n) % 65536) + 65536) % 65536;
+  return p408HexByte(Math.floor(v / 256)) + p408HexByte(v % 256);
+}
+
+function p408Utf8Hex(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code: Int = s.charCodeAt(i) as Int;
+    if (code < 0x80) {
+      out += p408HexByte(code);
+    } else if (code < 0x800) {
+      out += p408HexByte(0xC0 | (code >> 6));
+      out += p408HexByte(0x80 | (code & 0x3F));
+    } else {
+      out += p408HexByte(0xE0 | (code >> 12));
+      out += p408HexByte(0x80 | ((code >> 6) & 0x3F));
+      out += p408HexByte(0x80 | (code & 0x3F));
+    }
+  }
+  return out;
+}
+
+function p408MqttStrHex(s: string): string {
+  const h = p408Utf8Hex(s);
+  return p408U16Hex(Math.floor(h.length / 2)) + h;
+}
+
+function p408VarintHex(n: number): string {
+  let value = Math.floor(n);
+  if (value < 0) value = 0;
+  let out = "";
+  for (let i = 0; i < 4; i++) {
+    let b = value % 128;
+    value = Math.floor(value / 128);
+    if (value > 0) b = b + 128;
+    out += p408HexByte(b);
+    if (value == 0) break;
+  }
+  return out;
+}
+
+function p408HexToBytes(hex: string): number[] {
+  const out: number[] = [];
+  const chars = "0123456789abcdef";
+  const low = hex.toLowerCase();
+  for (let i = 0; i + 1 < low.length; i += 2) {
+    const hi = chars.indexOf(low.substring(i, i + 1));
+    const lo = chars.indexOf(low.substring(i + 1, i + 2));
+    if (hi < 0 || lo < 0) continue;
+    out.push(hi * 16 + lo);
+  }
+  return out;
+}
+
+function p408JsonEsc(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.substring(i, i + 1);
+    if (ch == "\\" || ch == "\"") {
+      out += "\\" + ch;
+    } else if (ch == "\n") {
+      out += "\\n";
+    } else if (ch == "\r") {
+      out += "\\r";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function p408WidgetToast(ctx: Context, msg: string): void {
+  try {
+    const h = new Handler(Looper.getMainLooper());
+    h.post(() => {
+      try {
+        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show();
+      } catch (e: Exception) {}
+    });
+  } catch (e: Exception) {}
+}
+
+class P408WidgetNetThread extends Thread {
+  private owner: P408WidgetMqttJob;
+
+  constructor(owner: P408WidgetMqttJob) {
+    super();
+    this.owner = owner;
+  }
+
+  override run(): void {
+    this.owner.runNetwork();
+  }
+}
+
+class P408WidgetMqttJob {
+  private ctx: Context;
+  private host: string;
+  private port: number;
+  private dev: string;
+  private user: string;
+  private pass: string;
+  private ownerToken: string;
+  private isShare: boolean;
+  private cmd: string;
+  private cmdLabel: string;
+  private socket: Socket | null = null;
+  private ssl: SSLSocket | null = null;
+  private inp: InputStream | null = null;
+  private out: OutputStream | null = null;
+  private timer: number = 0;
+  private rx: number[] = [];
+  private frag: number[] = [];
+  private packetId: number = 1;
+  private finished: boolean = false;
+  private wantStatus: boolean;
+  private onStatus: ((json: string) => void) | null;
+  private statusGot: boolean = false;
+  private onlineGot: boolean = false;
+  private graceTimer: number = 0;
+  private onDone: (ok: boolean, msg: string) => void;
+
+  constructor(
+    ctx: Context,
+    host: string,
+    port: number,
+    dev: string,
+    user: string,
+    pass: string,
+    ownerToken: string,
+    isShare: boolean,
+    cmd: string,
+    cmdLabel: string,
+    wantStatus: boolean,
+    onStatus: ((json: string) => void) | null,
+    onDone: (ok: boolean, msg: string) => void
+  ) {
+    this.ctx = ctx;
+    this.host = host;
+    this.port = port;
+    this.dev = dev;
+    this.user = user;
+    this.pass = pass;
+    this.ownerToken = ownerToken;
+    this.isShare = isShare;
+    this.cmd = cmd;
+    this.cmdLabel = cmdLabel;
+    this.wantStatus = wantStatus;
+    this.onStatus = onStatus;
+    this.onDone = onDone;
+  }
+
+  start(): void {
+    this.timer = setTimeout(() => {
+      this.finish(false, "连接超时");
+    }, 10000);
+    try {
+      const t = new P408WidgetNetThread(this);
+      t.start();
+    } catch (e: Exception) {
+      this.finish(false, "网络连接失败");
+    }
+  }
+
+  runNetwork(): void {
+    try {
+      const port = Math.round(this.port) as Int;
+      const raw = new Socket();
+      raw.connect(new InetSocketAddress(this.host, port), 8000);
+      this.socket = raw;
+      const factory = SSLSocketFactory.getDefault() as SSLSocketFactory;
+      const ssl = factory.createSocket(raw, this.host, port, true) as SSLSocket;
+      this.ssl = ssl;
+      ssl.setSoTimeout(8000);
+      // 开启证书主机名校验：裸 SSLSocket 默认不校验证书域名，
+      // 攻击者用任意合法证书即可中间人窃取账号口令并注入控车指令。
+      const sslParams = ssl.getSSLParameters() as SSLParameters;
+      sslParams.setEndpointIdentificationAlgorithm("HTTPS");
+      ssl.setSSLParameters(sslParams);
+      ssl.startHandshake();
+      const out = ssl.getOutputStream();
+      const inp = ssl.getInputStream();
+      this.out = out;
+      this.inp = inp;
+
+      this.sendHttpUpgrade();
+      if (!this.readHttpResponse()) {
+        this.finish(false, "WebSocket 握手失败");
+        return;
+      }
+      this.sendWsFrame(p408HexToBytes(this.buildConnectHex()), 2);
+      while (!this.finished) {
+        const data = this.readWsFrame();
+        if (this.finished) return;
+        if (data == null) {
+          this.finish(false, "连接已断开");
+          return;
+        }
+        if (data.length == 0) continue;
+        for (let i = 0; i < data.length; i++) this.rx.push(data[i]);
+        this.drainPackets();
+      }
+    } catch (e: Exception) {
+      this.finish(false, "网络连接失败");
+    }
+  }
+
+  private sendHttpUpgrade(): void {
+    const out = this.out;
+    if (out == null) return;
+    const port = Math.round(this.port).toString();
+    const req = "GET /mqtt HTTP/1.1\r\n"
+      + "Host: " + this.host + ":" + port + "\r\n"
+      + "Upgrade: websocket\r\n"
+      + "Connection: Upgrade\r\n"
+      + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      + "Sec-WebSocket-Protocol: mqtt\r\n"
+      + "Sec-WebSocket-Version: 13\r\n\r\n";
+    for (let i = 0; i < req.length; i++) {
+      out.write(req.charCodeAt(i) as Int);
+    }
+    out.flush();
+  }
+
+  private readByte(): Int {
+    const inp = this.inp;
+    if (inp == null) return -1;
+    try {
+      return inp.read();
+    } catch (e: Exception) {
+      return -1;
+    }
+  }
+
+  private readHttpResponse(): boolean {
+    const head: number[] = [];
+    while (head.length < 4096) {
+      const b = this.readByte();
+      if (b < 0) return false;
+      head.push(b & 255);
+      const n = head.length;
+      if (n >= 4 && head[n - 4] == 13 && head[n - 3] == 10 && head[n - 2] == 13 && head[n - 1] == 10) break;
+    }
+    for (let i = 0; i + 3 < head.length; i++) {
+      if (head[i] == 32 && head[i + 1] == 49 && head[i + 2] == 48 && head[i + 3] == 49) return true;
+    }
+    return false;
+  }
+
+  private sendWsFrame(payload: number[], opcode: Int): void {
+    const out = this.out;
+    if (out == null) return;
+    const len: Int = payload.length as Int;
+    out.write((0x80 | opcode) as Int);
+    if (len < 126) {
+      out.write((0x80 | len) as Int);
+    } else if (len <= 65535) {
+      out.write((0x80 | 126) as Int);
+      out.write(((len >> 8) & 255) as Int);
+      out.write((len & 255) as Int);
+    } else {
+      out.write((0x80 | 127) as Int);
+      out.write(0);
+      out.write(0);
+      out.write(0);
+      out.write(0);
+      out.write((((len >> 24) & 255) as Int));
+      out.write((((len >> 16) & 255) as Int));
+      out.write((((len >> 8) & 255) as Int));
+      out.write(((len & 255) as Int));
+    }
+    const seed = (Date.now() as number) % 65536;
+    const mask: Int[] = [
+      ((seed & 255) as Int),
+      (((seed >> 8) & 255) as Int),
+      (((seed * 7 + 13) & 255) as Int),
+      (((seed * 17 + 29) & 255) as Int)
+    ];
+    for (let i = 0; i < 4; i++) out.write(mask[i] as Int);
+    for (let i = 0; i < len; i++) out.write((((payload[i] ^ mask[i % 4]) & 255) as Int));
+    out.flush();
+  }
+
+  private readWsFrame(): number[] | null {
+    const b0 = this.readByte();
+    if (b0 < 0) return null;
+    const b1 = this.readByte();
+    if (b1 < 0) return null;
+    const fin = (b0 & 0x80) != 0;
+    const opcode = b0 & 0x0F;
+    const masked = (b1 & 0x80) != 0;
+    let len = b1 & 0x7F;
+    if (len == 126) {
+      const h = this.readByte();
+      const l = this.readByte();
+      if (h < 0 || l < 0) return null;
+      len = (h & 255) * 256 + (l & 255);
+    } else if (len == 127) {
+      len = 0;
+      for (let i = 0; i < 8; i++) {
+        const b = this.readByte();
+        if (b < 0) return null;
+        if (i >= 4) len = len * 256 + (b & 255);
+      }
+    }
+    const mask: number[] = [];
+    if (masked) {
+      for (let i = 0; i < 4; i++) {
+        const b = this.readByte();
+        if (b < 0) return null;
+        mask.push(b & 255);
+      }
+    }
+    const payload: number[] = [];
+    for (let i = 0; i < len; i++) {
+      const b = this.readByte();
+      if (b < 0) return null;
+      const v = b & 255;
+      payload.push(masked ? ((v ^ mask[i % 4]) & 255) : v);
+    }
+    if (opcode == 8) {
+      this.finish(false, "连接已断开");
+      return null;
+    }
+    if (opcode == 9) {
+      this.sendWsFrame(payload, 10);
+      return [];
+    }
+    if (opcode == 10) return [];
+    if (opcode == 1 || opcode == 2) {
+      if (fin) return payload;
+      this.frag = payload;
+      return [];
+    }
+    if (opcode == 0) {
+      for (let i = 0; i < payload.length; i++) this.frag.push(payload[i]);
+      if (fin) {
+        const out = this.frag;
+        this.frag = [];
+        return out;
+      }
+    }
+    return [];
+  }
+
+  private buildConnectHex(): string {
+    const cid = "app_" + this.dev + (this.isShare ? "_s_w" : "_m_w") + Math.floor(Math.random() * 100000000).toString();
+    let body = "0004" + "4d515454" + "04" + "c2" + "003c";
+    body += p408MqttStrHex(cid);
+    body += p408MqttStrHex(this.user);
+    body += p408MqttStrHex(this.pass);
+    return "10" + p408VarintHex(Math.floor(body.length / 2)) + body;
+  }
+
+  private buildPublishHex(): string {
+    const topic = "car/" + this.dev + "/cmd";
+    this.packetId = 1 + Math.floor(Math.random() * 65000);
+    let json = "{\"role\":\"" + (this.isShare ? "share" : "main") + "\",\"owner\":\"" + p408JsonEsc(this.ownerToken) + "\"";
+    if (this.cmd == "lock") json += ",\"relay2\":true";
+    else if (this.cmd == "unlock") json += ",\"relay3\":true";
+    else if (this.cmd == "trunk") json += ",\"trunk_btn\":true";
+    else if (this.cmd == "engine_start") json += ",\"engine_start_btn\":true";
+    else if (this.cmd == "engine_stop") json += ",\"engine_stop_btn\":true";
+    else if (this.cmd == "lock_after_stop") json += ",\"lock_after_stop\":true";
+    else if (this.cmd == "cancel_lock_after_stop") json += ",\"lock_after_stop\":false";
+    json += ",\"id\":\"w_" + Date.now().toString() + "_" + this.packetId.toString() + "\"}";
+    let body = p408MqttStrHex(topic);
+    body += p408U16Hex(this.packetId);
+    body += p408Utf8Hex(json);
+    return "32" + p408VarintHex(Math.floor(body.length / 2)) + body;
+  }
+
+  private buildSubscribeHex(): string {
+    this.packetId = 1 + Math.floor(Math.random() * 65000);
+    let body = p408U16Hex(this.packetId);
+    body += p408MqttStrHex("car/" + this.dev + "/status") + "00";
+    body += p408MqttStrHex("car/" + this.dev + "/online") + "00";
+    return "82" + p408VarintHex(Math.floor(body.length / 2)) + body;
+  }
+
+  private utf8Decode(bytes: number[]): string {
+    let out = "";
+    let i = 0;
+    while (i < bytes.length) {
+      const b = bytes[i] & 255;
+      if (b < 128) {
+        out += String.fromCharCode(b);
+        i++;
+      } else if (b < 224 && i + 1 < bytes.length) {
+        out += String.fromCharCode(((b & 31) << 6) | (bytes[i + 1] & 63));
+        i += 2;
+      } else if (i + 2 < bytes.length) {
+        out += String.fromCharCode(((b & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63));
+        i += 3;
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  private handleStatusMessage(topic: string, text: string): void {
+    if (topic.endsWith("/status")) {
+      this.statusGot = true;
+      if (this.onStatus != null) {
+        try { this.onStatus?.invoke(text); } catch (e: Exception) {}
+      }
+      if (this.onlineGot) this.finish(true, "状态已同步");
+      else {
+        this.graceTimer = setTimeout(() => {
+          this.graceTimer = 0;
+          this.finish(true, "状态已同步");
+        }, 350);
+      }
+    } else if (topic.endsWith("/online")) {
+      this.onlineGot = true;
+      let online = false;
+      try { online = text.trim() == "1"; } catch (e: Exception) {}
+      try {
+        const prefs = this.ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+        const ch = prefs.getInt("channel", 0);
+        const newCh = online ? 1 : 0;
+        if (ch != newCh) {
+          const ed = prefs.edit();
+          ed.putInt("channel", newCh);
+          ed.apply();
+          p408WidgetUpdateAllSafe(this.ctx);
+        }
+      } catch (e: Exception) {}
+      if (this.statusGot) this.finish(true, "状态已同步");
+    }
+  }
+
+  private handlePublishPacket(start: Int, total: Int): void {
+    if (start + 2 > total) return;
+    const tlen = ((this.rx[start] & 255) << 8) | (this.rx[start + 1] & 255);
+    const tstart = start + 2;
+    const tend = tstart + tlen;
+    if (tend > total) return;
+    const topicBytes: number[] = [];
+    for (let i = tstart; i < tend; i++) topicBytes.push(this.rx[i]);
+    const topic = this.utf8Decode(topicBytes);
+    let pstart = tend;
+    const qos = (this.rx[0] >> 1) & 3;
+    if (qos > 0) pstart += 2;
+    if (pstart > total) return;
+    const payloadBytes: number[] = [];
+    for (let i = pstart; i < total; i++) payloadBytes.push(this.rx[i]);
+    this.handleStatusMessage(topic, this.utf8Decode(payloadBytes));
+  }
+
+  private drainPackets(): void {
+    while (!this.finished && this.rx.length >= 2) {
+      let idx = 1;
+      let rem = 0;
+      let mult = 1;
+      let complete = false;
+      for (let i = 0; i < 4 && idx < this.rx.length; i++) {
+        const b = this.rx[idx];
+        idx++;
+        rem += (b & 127) * mult;
+        if ((b & 128) == 0) {
+          complete = true;
+          break;
+        }
+        mult *= 128;
+      }
+      if (!complete) return;
+      const total = idx + rem;
+      if (this.rx.length < total) return;
+      const type = (this.rx[0] >> 4) & 15;
+      if (type == 2) {
+        const rc = (idx + 1 < total) ? this.rx[idx + 1] : 255;
+        if (rc == 0) {
+          this.sendWsFrame(p408HexToBytes(this.wantStatus ? this.buildSubscribeHex() : this.buildPublishHex()), 2);
+        } else {
+          this.finish(false, "MQTT 认证失败(" + rc.toString() + ")");
+          return;
+        }
+      } else if (type == 4 && !this.wantStatus) {
+        this.finish(true, this.cmdLabel);
+        return;
+      } else if (type == 3 && this.wantStatus) {
+        this.handlePublishPacket(idx as Int, total as Int);
+        if (this.finished) return;
+      }
+      const rest: number[] = [];
+      for (let i = total; i < this.rx.length; i++) rest.push(this.rx[i]);
+      this.rx = rest;
+    }
+  }
+
+  private finish(ok: boolean, msg: string): void {
+    if (this.finished) return;
+    this.finished = true;
+    if (this.timer != 0) {
+      clearTimeout(this.timer);
+      this.timer = 0;
+    }
+    if (this.graceTimer != 0) {
+      clearTimeout(this.graceTimer);
+      this.graceTimer = 0;
+    }
+    try {
+      const ssl = this.ssl;
+      if (ssl != null) ssl.close();
+    } catch (e: Exception) {}
+    try {
+      const raw = this.socket;
+      if (raw != null) raw.close();
+    } catch (e: Exception) {}
+    this.onDone(ok, msg);
+  }
+}
+
+// ==================== 桌面卡片点击处理（广播直发，不依赖后台启动前台服务） ====================
+function p408WidgetCmdLabel(cmd: string): string {
+  if (cmd == "lock") return "锁车";
+  if (cmd == "unlock") return "解锁";
+  if (cmd == "trunk") return "后备箱";
+  if (cmd == "engine_start") return "启动";
+  if (cmd == "engine_stop") return "熄火";
+  return "";
+}
+
+function p408WidgetSetBusy(ctx: Context, cmd: string, busyToken: string): void {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const ed = prefs.edit();
+    ed.putString("busyCmd", cmd);
+    ed.putString("busyToken", busyToken);
+    ed.putString("busyUntil", (Date.now() + 12000).toString());
+    ed.apply();
+    updateP408WidgetAll(ctx);
+    const h = new Handler(Looper.getMainLooper());
+    h.postDelayed(() => {
+      p408WidgetClearBusy(ctx, busyToken);
+    }, 12000);
+  } catch (e: Exception) {}
+}
+
+function p408WidgetClearBusy(ctx: Context, busyToken: string): void {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const tokenRaw = prefs.getString("busyToken", "");
+    const token = tokenRaw != null ? tokenRaw : "";
+    if (token != busyToken) return;
+    const ed = prefs.edit();
+    ed.putString("busyCmd", "");
+    ed.putString("busyToken", "");
+    ed.putString("busyUntil", "0");
+    ed.apply();
+    updateP408WidgetAll(ctx);
+  } catch (e: Exception) {}
+}
+
+function p408WidgetSetClickFeedback(ctx: Context, cmd: string): void {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const token = cmd + "_" + Date.now().toString();
+    const untilStr = (Date.now() + P408_WIDGET_CLICK_HOLD_MS).toString();
+    const ed = prefs.edit();
+    ed.putString("clickedCmd", cmd);
+    ed.putString("clickedToken", token);
+    ed.putString("clickedUntil", untilStr);
+    ed.apply();
+    updateP408WidgetAll(ctx);
+    const h = new Handler(Looper.getMainLooper());
+    h.postDelayed(() => {
+      try {
+        const p = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+        const curRaw = p.getString("clickedToken", "");
+        const cur = curRaw != null ? curRaw : "";
+        if (cur != token) return;
+        const e2 = p.edit();
+        e2.putString("clickedCmd", "");
+        e2.putString("clickedToken", "");
+        e2.putString("clickedUntil", "0");
+        e2.apply();
+        updateP408WidgetAll(ctx);
+      } catch (e: Exception) {}
+    }, 3080); // P408_WIDGET_CLICK_HOLD_MS(3000) + 80ms，等下一次主线程刷新再清掉绿底
+  } catch (e: Exception) {}
+}
+
+function p408WidgetSendCloud(ctx: Context, cmd: string, label: string, onDone: (ok: boolean, msg: string) => void): boolean {
+  if (p408WidgetSending) return false;
+  const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+  const hostV = prefs.getString("wHost", "");
+  const devV = prefs.getString("wDev", "");
+  const userV = prefs.getString("wUser", "");
+  const passV = prefs.getString("wPass", "");
+  const ownerV = prefs.getString("wOwner", "");
+  const host = hostV != null ? hostV : "";
+  const dev = devV != null ? devV : "";
+  const user = userV != null ? userV : "";
+  const pass = passV != null ? passV : "";
+  const owner = ownerV != null ? ownerV : "";
+  if (host == "" || dev == "" || user == "" || pass == "") return false;
+  const port = prefs.getInt("wPort", 8084);
+  const isShare = prefs.getBoolean("wShare", false);
+  p408WidgetSending = true;
+  const job = new P408WidgetMqttJob(
+    ctx, host, port, dev, user, pass, owner, isShare, cmd, label,
+    false, null,
+    (ok: boolean, msg: string) => {
+      p408WidgetSending = false;
+      onDone(ok, msg);
+    }
+  );
+  job.start();
+  return true;
+}
+
+function p408WidgetUpdateAllSafe(ctx: Context): void {
+  try {
+    const h = new Handler(Looper.getMainLooper());
+    h.post(() => {
+      try { updateP408WidgetAll(ctx); } catch (e: Exception) {}
+    });
+  } catch (e: Exception) {}
+}
+
+function p408WidgetJsonBool(txt: string, key: string, defVal: boolean): boolean {
+  try {
+    const k = "\"" + key + "\":";
+    const i = txt.indexOf(k);
+    if (i < 0) return defVal;
+    const tail = txt.substring(i + k.length);
+    if (tail.indexOf("true") == 0) return true;
+    if (tail.indexOf("false") == 0) return false;
+    return defVal;
+  } catch (e: Exception) {
+    return defVal;
+  }
+}
+
+function p408WidgetApplyCloudStatus(ctx: Context, text: string): void {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const ed = prefs.edit();
+    let changed = false;
+    const oldRun = prefs.getBoolean("carRunning", false);
+    const running = p408WidgetJsonBool(text, "car_running", oldRun);
+    if (oldRun != running) {
+      ed.putBoolean("carRunning", running);
+      changed = true;
+    }
+    const oldLock = prefs.getInt("carLock", -1);
+    const locked = p408WidgetJsonBool(text, "car_lock", oldLock == 1);
+    const newLock = locked ? 1 : 0;
+    if (oldLock != newLock) {
+      ed.putInt("carLock", newLock);
+      changed = true;
+    }
+    const oldDoor = prefs.getInt("doorOpen", -1);
+    const door = p408WidgetJsonBool(text, "door_open", oldDoor == 1);
+    const newDoor = door ? 1 : 0;
+    if (oldDoor != newDoor) {
+      ed.putInt("doorOpen", newDoor);
+      changed = true;
+    }
+    // 收到真实运行状态后清掉“启动中”占位，避免按钮/文案卡在启动中
+    if (prefs.getBoolean("engineStarting", false) && running) {
+      ed.putBoolean("engineStarting", false);
+      changed = true;
+    }
+    if (changed) {
+      ed.apply();
+      p408WidgetUpdateAllSafe(ctx);
+    }
+  } catch (e: Exception) {}
+}
+
+function p408WidgetFetchStatusCloud(ctx: Context, gen: number, done: (ok: boolean, msg: string) => void): void {
+  if (p408WidgetStatusBusy) {
+    done(false, "busy");
+    return;
+  }
+  const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+  const hostV = prefs.getString("wHost", "");
+  const devV = prefs.getString("wDev", "");
+  const userV = prefs.getString("wUser", "");
+  const passV = prefs.getString("wPass", "");
+  const ownerV = prefs.getString("wOwner", "");
+  const host = hostV != null ? hostV : "";
+  const dev = devV != null ? devV : "";
+  const user = userV != null ? userV : "";
+  const pass = passV != null ? passV : "";
+  const owner = ownerV != null ? ownerV : "";
+  if (host == "" || dev == "" || user == "" || pass == "") {
+    done(false, "未配置远程连接");
+    return;
+  }
+  const port = prefs.getInt("wPort", 8084);
+  const isShare = prefs.getBoolean("wShare", false);
+  p408WidgetStatusBusy = true;
+  const job = new P408WidgetMqttJob(
+    ctx, host, port, dev, user, pass, owner, isShare, "", "同步状态",
+    true,
+    (json: string) => {
+      if (gen == p408WidgetSyncGen) p408WidgetApplyCloudStatus(ctx, json);
+    },
+    (ok: boolean, msg: string) => {
+      p408WidgetStatusBusy = false;
+      done(ok, msg);
+    }
+  );
+  job.start();
+}
+
+function p408WidgetSyncTargetReached(ctx: Context, cmd: string): boolean {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const running = prefs.getBoolean("carRunning", false);
+    const locked = prefs.getInt("carLock", -1) == 1;
+    if (cmd == "engine_start") return running;
+    if (cmd == "engine_stop") return !running;
+    if (cmd == "lock") return locked;
+    if (cmd == "unlock") return !locked;
+    return true;
+  } catch (e: Exception) {
+    return true;
+  }
+}
+
+// 小组件按钮在 APP 不在前台/后台无感服务未运行时直接走 MQTT 发命令，
+// 这里在命令发出后按阶梯拉取云端 retained 状态回写卡片，直到目标状态达成或次数用尽。
+function p408WidgetSyncTick(ctx: Context, gen: number, cmd: string, maxAttempts: number): void {
+  p408WidgetSyncTimer = 0;
+  if (gen != p408WidgetSyncGen) return;
+  p408WidgetSyncAttempt++;
+  const isEngine = cmd == "engine_start" || cmd == "engine_stop";
+  p408WidgetFetchStatusCloud(ctx, gen, (ok: boolean, msg: string) => {
+    if (gen != p408WidgetSyncGen) return;
+    let reached = false;
+    if (ok) reached = p408WidgetSyncTargetReached(ctx, cmd);
+    if (reached) return;
+    if (p408WidgetSyncAttempt < maxAttempts) {
+      let delay = 3000;
+      if (p408WidgetSyncAttempt == 1) delay = 2500;
+      else if (isEngine && p408WidgetSyncAttempt >= 3) delay = 5000;
+      p408WidgetSyncTimer = setTimeout(() => {
+        p408WidgetSyncTick(ctx, gen, cmd, maxAttempts);
+      }, delay);
+    } else if (cmd == "engine_start") {
+      try {
+        const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+        if (prefs.getBoolean("engineStarting", false)) {
+          const ed = prefs.edit();
+          ed.putBoolean("engineStarting", false);
+          ed.apply();
+          p408WidgetUpdateAllSafe(ctx);
+        }
+      } catch (e: Exception) {}
+    }
+  });
+}
+
+function p408WidgetPollCloudLock(ctx: Context, gen: number, attempt: number): void {
+  p408WidgetSyncTimer = 0;
+  if (gen != p408WidgetSyncGen) return;
+  p408WidgetFetchStatusCloud(ctx, gen, (ok: boolean, _msg: string) => {
+    try {
+      if (gen != p408WidgetSyncGen) return;
+      const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+      const locked = prefs.getInt("carLock", -1) == 1;
+      if (locked || attempt >= 12) {
+        if (prefs.getBoolean("lockPending", false)) {
+          const ed = prefs.edit();
+          ed.putBoolean("lockPending", false);
+          ed.apply();
+        }
+        p408WidgetUpdateAllSafe(ctx);
+        p408BgLog("lock cloud widget sync done locked=" + (locked ? "1" : "0") + " attempt=" + attempt);
+        return;
+      }
+      p408WidgetSyncTimer = setTimeout(() => {
+        try {
+          p408WidgetPollCloudLock(ctx, gen, attempt + 1);
+        } catch (e2: Exception) {}
+      }, 2500);
+    } catch (e: Exception) {}
+  });
+}
+
+function p408WidgetStartStatusSync(ctx: Context, cmd: string): void {
+  p408WidgetSyncGen++;
+  const gen = p408WidgetSyncGen;
+  if (p408WidgetSyncTimer != 0) {
+    clearTimeout(p408WidgetSyncTimer);
+    p408WidgetSyncTimer = 0;
+  }
+  p408WidgetSyncAttempt = 0;
+  const isEngine = cmd == "engine_start" || cmd == "engine_stop";
+  const maxAttempts = isEngine ? 7 : 4;
+  // 等待固件执行并上报后再拉状态
+  p408WidgetSyncTimer = setTimeout(() => {
+    p408WidgetSyncTick(ctx, gen, cmd, maxAttempts);
+  }, 1800);
+}
+
+function p408HandleWidgetClick(ctx: Context, cmd: string, done: () => void): void {
+  const label = p408WidgetCmdLabel(cmd);
+  if (label == "") {
+    done();
+    return;
+  }
+  if (p408WidgetSending) {
+    p408WidgetToast(ctx, "正在发送，请稍候");
+    done();
+    return;
+  }
+  p408WidgetSetClickFeedback(ctx, cmd);
+  const busyToken = cmd + "_" + Date.now().toString();
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const ed = prefs.edit();
+    if (cmd == "engine_start") ed.putBoolean("engineStarting", true);
+    else if (cmd == "engine_stop") ed.putBoolean("engineStarting", false);
+    // 用户主动点小组件按键后，以本次指令的状态同步为准，取消云端兜底锁车的“锁车中”占位
+    ed.putBoolean("lockPending", false);
+    ed.apply();
+  } catch (e: Exception) {}
+  p408WidgetSetBusy(ctx, cmd, busyToken);
+  p408WidgetToast(ctx, "正在发送：" + label);
+  let finished = false;
+  const complete = (ok: boolean, msg: string): void => {
+    if (finished) return;
+    finished = true;
+    const h = new Handler(Looper.getMainLooper());
+    h.post(() => {
+      p408WidgetClearBusy(ctx, busyToken);
+      if (ok) {
+        p408WidgetToast(ctx, "已发送：" + label);
+        p408WidgetStartStatusSync(ctx, cmd);
+      } else {
+        try {
+          const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+          if (prefs.getBoolean("engineStarting", false)) {
+            const ed = prefs.edit();
+            ed.putBoolean("engineStarting", false);
+            ed.apply();
+            updateP408WidgetAll(ctx);
+          }
+        } catch (e: Exception) {}
+        p408WidgetToast(ctx, "发送失败：" + msg);
+      }
+      done();
+    });
+  };
+  // 原生后台服务在线时优先走蓝牙；固件 BLE 指令名为 start/stop，不能直接发 engine_start/engine_stop
+  if (p408BgSendWidgetBle != null) {
+    try {
+      let bleCmd = cmd;
+      if (cmd == "engine_start") bleCmd = "start";
+      else if (cmd == "engine_stop") bleCmd = "stop";
+      if (p408BgSendWidgetBle?.invoke(bleCmd) == true) {
+        complete(true, label);
+        return;
+      }
+    } catch (e: Exception) {}
+  }
+  // 蓝牙不可用则直接走 4G MQTT，不拉起 APP
+  const started = p408WidgetSendCloud(ctx, cmd, label, (ok: boolean, msg: string) => {
+    complete(ok, ok ? label : msg);
+  });
+  if (!started) complete(false, "未配置远程连接，请先打开 APP");
+}
+
+function p408UpdateWidgetBgState(ctx: Context, ready: boolean, updateLock: boolean, carLockVal: boolean, carRunningVal: boolean): void {
+  try {
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    let changed = false;
+    const ed = prefs.edit();
+    const oldReady = prefs.getBoolean("bgBleReady", false);
+    if (oldReady != ready) {
+      ed.putBoolean("bgBleReady", ready);
+      changed = true;
+    }
+    if (updateLock) {
+      const newLock = carLockVal ? 1 : 0;
+      if (prefs.getInt("carLock", -1) != newLock) {
+        ed.putInt("carLock", newLock);
+        changed = true;
+      }
+      if (prefs.getBoolean("carRunning", false) != carRunningVal) {
+        ed.putBoolean("carRunning", carRunningVal);
+        changed = true;
+      }
+      if (prefs.getBoolean("engineStarting", false) && carRunningVal) {
+        ed.putBoolean("engineStarting", false);
+        changed = true;
+      }
+      // 新鲜 BLE STATUS 比云端轮询更新：取消“锁车中”占位并停止云端锁车轮询，避免旧云端状态回写
+      if (prefs.getBoolean("lockPending", false)) {
+        ed.putBoolean("lockPending", false);
+        changed = true;
+        p408WidgetSyncGen++;
+        if (p408WidgetSyncTimer != 0) {
+          clearTimeout(p408WidgetSyncTimer);
+          p408WidgetSyncTimer = 0;
+        }
+      }
+    }
+    if (changed) {
+      ed.apply();
+      updateP408WidgetAll(ctx);
+    }
+  } catch (e: Exception) {}
+}
+
+class P408GattCallback extends BluetoothGattCallback {
+  private owner: P408KeepAliveService;
+
+  constructor(owner: P408KeepAliveService) {
+    super();
+    this.owner = owner;
+  }
+
+  override onConnectionStateChange(gatt: BluetoothGatt | null, status: Int, newState: Int): void {
+    this.owner.handleGattConnection(gatt, status, newState);
+  }
+
+  override onServicesDiscovered(gatt: BluetoothGatt | null, status: Int): void {
+    this.owner.handleServicesDiscovered(gatt, status);
+  }
+
+  override onDescriptorWrite(gatt: BluetoothGatt | null, descriptor: BluetoothGattDescriptor | null, status: Int): void {
+    this.owner.handleDescriptorWrite(gatt, status);
+  }
+
+  override onCharacteristicChanged(gatt: BluetoothGatt | null, characteristic: BluetoothGattCharacteristic | null): void {
+    this.owner.handleBleCharacteristic(characteristic);
+  }
+
+  override onCharacteristicWrite(gatt: BluetoothGatt | null, characteristic: BluetoothGattCharacteristic | null, status: Int): void {
+    this.owner.handleCharacteristicWrite(characteristic, status);
+  }
+
+  override onReadRemoteRssi(gatt: BluetoothGatt | null, rssi: Int, status: Int): void {
+    this.owner.handleRemoteRssi(rssi, status);
+  }
+}
+
+class P408ScanCallback extends ScanCallback {
+  private owner: P408KeepAliveService;
+
+  constructor(owner: P408KeepAliveService) {
+    super();
+    this.owner = owner;
+  }
+
+  override onScanResult(callbackType: Int, result: ScanResult): void {
+    this.owner.handleDirectScanResult(result);
+  }
+
+  override onScanFailed(errorCode: Int): void {
+    this.owner.handleDirectScanFailed(errorCode);
+  }
+}
+
+@Suppress("DEPRECATION")
+class P408KeepAliveService extends Service {
+  private wakeLock: PowerManager.WakeLock | null = null;
+  private gatt: BluetoothGatt | null = null;
+  private writeChar: BluetoothGattCharacteristic | null = null;
+  private notifyChar: BluetoothGattCharacteristic | null = null;
+  private gattCallback: P408GattCallback | null = null;
+  private notificationManager: NotificationManager | null = null;
+
+  private bleConnected: boolean = false;
+  private blePaired: boolean = false;
+  private connecting: boolean = false;
+  private bgScanning: boolean = false;
+  private bgScanPendingIntent: PendingIntent | null = null;
+  private bgScanRefreshTimer: number = 0;
+  private bgNearScanning: boolean = false;
+  private bgNearScanPendingIntent: PendingIntent | null = null;
+  private directScanCallback: P408ScanCallback | null = null;
+  private scanSeenAddrs: string = ",";
+  private backgroundActive: boolean = false;
+  private destroyFlag: boolean = false;
+  private justCreated: boolean = false;
+  private widgetOnly: boolean = false;
+
+  private mac: string = "";
+  private token: string = "";
+  private pairKey: string = "";
+  // 归属令牌：仅用于生成认证指纹，车端据此判断本机是否仍是在册车主/共享手机
+  private ownerToken: string = "";
+  private threshold: number = -65;
+  private connectTrigger: boolean = false;
+  private autoRetry: boolean = false;
+  private carLock: boolean = true;
+  private carRunning: boolean = false;
+  private passiveUnlocked: boolean = false;
+  private passiveWasNear: boolean = false;
+  private filteredRssi: number | null = null;
+  private nearCount: number = 0;
+  private nearConfirmCount: number = 0;
+  private weakCount: number = 0;
+  private unlockFailed: boolean = false;
+  private unlockCooldownUntil: number = 0;
+  private lastRssi: number = -127;
+  private lastRssiTs: number = 0;
+  private lastActionTs: number = 0;
+  private lastStateSaveTs: number = 0;
+  private retryDelay: number = 1000;
+  private leaveLockTimer: number = 0;
+    private pendingOffLock: boolean = false;
+  private pendingOffLockAttempt: number = 0;
+  private pendingOffLockSending: boolean = false;
+  private pendingOffLockBackupTimer: number = 0;
+  private pendingOffLockAcked: boolean = false;
+
+  private rxBuf: string = "";
+  private authRetries: number = 0;
+  private authTimer: number = 0;
+  private connectTimer: number = 0;
+  private reconnectTimer: number = 0;
+  private rssiTimer: number = 0;
+  private rssiLoopOn: boolean = false;
+  private heartbeatTimer: number = 0;
+  private connectDelayTimer: number = 0;
+  private usingAutoConnect: boolean = false;
+  private lastWriteCmd: string = "";
+  // GATT 同一时刻只能有一个写操作在途：心跳 ping、解锁/锁车指令统一排队串行发送，
+  // 避免 ping 与 unlock 撞在一起时后一条被丢弃或回调整错位（1.0.83/84 日志里 unlock 总在 5 秒心跳点附近）
+  private cmdQueue: Array<string> = [];
+  private writeBusy: boolean = false;
+  private writeRetry: number = 0;
+  private lastUnlockSentTs: number = 0;
+  // 无感解锁成功后的一段保护时间：此时手机往往还在走近、RSSI 在阈值附近抖动，
+  // 不能刚解锁 4 秒就按弱信号判定“已离开”并锁车，否则表现为后台解锁后又自己锁上、打开 APP 才解锁
+  private leaveHoldUntil: number = 0;
+
+  constructor() {
+    super();
+  }
+
+  override onCreate(): void {
+    super.onCreate();
+    p408KeepAliveRunning = true;
+    this.destroyFlag = false;
+    this.justCreated = true;
+    p408BgSendWidgetBle = (cmd: string): boolean => {
+      return this.sendCmd(cmd);
+    };
+    p408BgLog("service onCreate running=1");
+    try {
+      const ctx = UTSAndroid.getAppContext()!;
+      const pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager;
+      const lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "P408:passiveKeepalive");
+      lock.setReferenceCounted(false);
+      lock.acquire();
+      this.wakeLock = lock;
+    } catch (e: Exception) {
+      console.log("P408KeepAliveService wakelock failed", e);
+    }
+  }
+
+  override onBind(_intent?: Intent): IBinder | null {
+    return null;
+  }
+
+  override onStartCommand(intent: Intent | null, _flags: Int, _startId: Int): Int {
+    const ctx = UTSAndroid.getAppContext()!;
+    const existedBefore = !this.justCreated;
+    this.justCreated = false;
+    const action = intent != null ? intent.getAction() : null;
+    p408BgLog("onStartCommand action=" + (action != null ? action : "null") + " justCreated=" + (existedBefore ? "0" : "1"));
+
+    if (action == P408_ACTION_DEVICE_NEAR) {
+      const nearPrefs = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+      if (!nearPrefs.getBoolean("active", false)) return Service.START_STICKY;
+      let matched = false;
+      try {
+        const list: ArrayList<ScanResult> | null = intent != null ? intent.getParcelableArrayListExtra<ScanResult>(BluetoothLeScanner.EXTRA_LIST_SCAN_RESULT) : null;
+        if (list != null) {
+          for (let i = 0; i < list.size; i++) {
+            const sr = list.get(i as Int);
+            if (sr == null) continue;
+            const dev = sr.getDevice();
+            if (dev != null) {
+              const addr = dev.getAddress();
+              if (addr != null && this.mac != "" && addr.toUpperCase() == this.mac.toUpperCase()) {
+                matched = true;
+                break;
+              }
+            }
+            const rec = sr.getScanRecord();
+            if (rec != null) {
+              const nm = rec.getDeviceName();
+              if (nm != null) {
+                const low = nm.toLowerCase();
+                if (low.indexOf("air") >= 0 || low.indexOf("5101") >= 0 || low.indexOf("p408") >= 0 || low.indexOf("408") >= 0 || low.indexOf("zzz") >= 0) {
+                  matched = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      } catch (eNear: Exception) {
+        p408BgLog("near scan result parse failed: " + eNear);
+      }
+      if (!matched) return Service.START_STICKY;
+      this.startNotification(ctx);
+      this.backgroundActive = true;
+      this.loadConfig();
+      this.stopBgScan(true);
+      this.saveActive(true);
+      p408BgLog("device matched by no-filter bg scan, direct connect");
+      this.startBle(false);
+      return Service.START_STICKY;
+    }
+
+    if (action == P408_ACTION_WIDGET_CMD) {
+      const prefs = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+      const activePref = prefs.getBoolean("active", false);
+      const keepService = existedBefore || activePref || this.backgroundActive;
+      this.widgetOnly = !keepService;
+      if (this.widgetOnly) {
+        this.startWidgetNotification(ctx);
+      } else if (!existedBefore) {
+        this.startNotification(ctx);
+      }
+      if (activePref && !this.backgroundActive) {
+        this.backgroundActive = true;
+        this.loadConfig();
+        this.startBle();
+      }
+      const cmdRaw = intent != null ? intent.getStringExtra(P408_WIDGET_ACTION_EXTRA) : null;
+      this.handleWidgetCommand(cmdRaw != null ? cmdRaw : "");
+      return Service.START_STICKY;
+    }
+
+    this.startNotification(ctx);
+    if (action == P408_ACTION_KEEP_ALIVE) {
+      // 仅由页面在前台拉起前台服务占位；哪怕 prefs 里残留 active=true，也不得抢在页面 JS 蓝牙之前启动原生 GATT
+      return Service.START_STICKY;
+    }
+    if (action == P408_ACTION_DEVICE_FOUND) {
+      // 系统 PendingIntent 过滤扫描在后台发现车辆蓝牙：立即停止扫描并直连一次
+      const activeNow = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).getBoolean("active", false);
+      if (!activeNow) {
+        console.log("[P408BG] device found but passive inactive, ignore");
+        p408BgLog("device found but inactive, ignore");
+        try { this.stopForeground(true); } catch (e: Exception) {}
+        try { this.stopSelf(); } catch (e: Exception) {}
+        return Service.START_NOT_STICKY;
+      }
+      this.backgroundActive = true;
+      this.loadConfig();
+      this.stopBgScan(true);
+      this.saveActive(true);
+      console.log("[P408BG] device found by bg scan, direct connect");
+      p408BgLog("device found by bg scan, active=1");
+      this.startBle(false);
+      return Service.START_STICKY;
+    }
+    if (action == P408_ACTION_STOP_PASSIVE) {
+      const cancelPending = intent != null && intent.getBooleanExtra("cancelPending", false);
+      const keepService = intent != null && intent.getBooleanExtra("keepService", false);
+      if (cancelPending && this.pendingOffLock) {
+        this.backgroundActive = true;
+        this.cancelPendingOffLock("passive_off");
+      }
+      this.stopBle("stop_action");
+      this.backgroundActive = false;
+      this.saveActive(false);
+      if (keepService) {
+        // 页面在前台把 BLE 收回时只停后台 GATT，保留已启动的前台服务空闲运行；
+        // Android 12+ 不允许之后切后台再从后台新建前台服务，不能在这里 stopSelf
+        return Service.START_STICKY;
+      }
+      try { this.stopForeground(true); } catch (e: Exception) {}
+      try { this.stopSelf(); } catch (e: Exception) {}
+      return Service.START_NOT_STICKY;
+    }
+    const prefs = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+    const active = prefs.getBoolean("active", false);
+    if (action == null && this.backgroundActive) {
+      // 已由页面交接启动后台无感：后续重复的 startP408KeepAlive/ensureForeground 调用只确保服务存活，
+      // 绝不能再次 startBle 抢跑交接延迟或打断当前连接
+      return Service.START_STICKY;
+    }
+    this.backgroundActive = active || action == P408_ACTION_START_PASSIVE;
+    if (this.backgroundActive) {
+      this.loadConfig();
+      this.saveActive(true);
+      const delayMs = (action == P408_ACTION_START_PASSIVE) ? prefs.getInt("connectDelayMs", 0) : 0;
+      clearTimeout(this.connectDelayTimer);
+      this.connectDelayTimer = 0;
+      if (delayMs > 0) {
+        // 页面刚发完交接还要 closeBLEConnection，延后连 GATT，避免两个客户端争抢同一设备导致 133/超时
+        this.connectDelayTimer = setTimeout(() => {
+          this.connectDelayTimer = 0;
+          if (this.backgroundActive && !this.destroyFlag) this.startBle(false);
+        }, delayMs);
+      } else {
+        this.startBle(false);
+      }
+      if (this.pendingOffLock && !this.carLock) {
+        // 从页面交接过来的待熄火锁车：服务启动后稍等 BLE/RSSI 就绪再补发，避免与靠近取消竞争
+        setTimeout(() => {
+          if (this.backgroundActive && this.pendingOffLock && !this.carLock && !this.destroyFlag) {
+            this.sendPendingOffLockCommand();
+          }
+        }, 2000);
+      }
+    } else {
+      this.stopBle("not_active");
+    }
+    return Service.START_STICKY;
+  }
+
+  private handleWidgetCommand(cmdRaw: string): void {
+    let cmd = cmdRaw;
+    if (cmd == "") return;
+    let bleCmd = "";
+    let label = "";
+    if (cmd == "lock") { bleCmd = "lock"; label = "锁车"; }
+    else if (cmd == "unlock") { bleCmd = "unlock"; label = "解锁"; }
+    else if (cmd == "trunk") { bleCmd = "trunk"; label = "后备箱"; }
+    else if (cmd == "engine_start") { bleCmd = "start"; label = "启动"; }
+    else if (cmd == "engine_stop") { bleCmd = "stop"; label = "熄火"; }
+    else return;
+
+    const ctx = UTSAndroid.getAppContext()!;
+    if (cmd == "lock" || cmd == "unlock" || cmd == "engine_start") {
+      // 手动锁车/解锁/启动会由固件取消待熄火锁车：原生只清本地待锁和云端补发定时器，不再额外发取消指令抢蓝牙写队列
+      this.pendingOffLock = false;
+      this.pendingOffLockAttempt = 0;
+      this.pendingOffLockAcked = false;
+      this.clearPendingOffLockBackup();
+      this.saveState();
+      try {
+        const ped = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+        ped.putBoolean("pendingOffLock", false);
+        ped.apply();
+      } catch (e: Exception) {}
+    }
+
+    if (this.bleConnected && this.blePaired && bleCmd != "") {
+      if (this.sendCmd(bleCmd)) {
+        p408WidgetToast(ctx, "已发送：" + label);
+        this.finishWidgetAction();
+        return;
+      }
+    }
+
+    if (p408WidgetSending) {
+      p408WidgetToast(ctx, "正在发送，请稍候");
+      this.finishWidgetAction();
+      return;
+    }
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const hostV = prefs.getString("wHost", "");
+    const devV = prefs.getString("wDev", "");
+    const userV = prefs.getString("wUser", "");
+    const passV = prefs.getString("wPass", "");
+    const ownerV = prefs.getString("wOwner", "");
+    const host = hostV != null ? hostV : "";
+    const dev = devV != null ? devV : "";
+    const user = userV != null ? userV : "";
+    const pass = passV != null ? passV : "";
+    const owner = ownerV != null ? ownerV : "";
+    const port = prefs.getInt("wPort", 8084);
+    const isShare = prefs.getBoolean("wShare", false);
+    if (host == "" || dev == "" || user == "" || pass == "") {
+      p408WidgetToast(ctx, "未配置远程连接，请先打开 APP");
+      this.finishWidgetAction();
+      return;
+    }
+    p408WidgetSending = true;
+    const job = new P408WidgetMqttJob(
+      ctx, host, port, dev, user, pass, owner, isShare, cmd, label,
+      false, null,
+      (ok: boolean, msg: string) => {
+        p408WidgetSending = false;
+        if (ok) p408WidgetToast(ctx, "已发送：" + label);
+        else p408WidgetToast(ctx, "发送失败：" + msg);
+        this.finishWidgetAction();
+      }
+    );
+    job.start();
+  }
+
+  // 原生后台 4G 兜底：蓝牙未连接/写失败时，用 APP 保存的 MQTT 凭证直接发布一条控制指令
+  private sendCloudCommand(cmd: string, label: string, onDone: (ok: boolean) => void): boolean {
+    if (p408WidgetSending) return false;
+    const ctx = UTSAndroid.getAppContext()!;
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const hostV = prefs.getString("wHost", "");
+    const devV = prefs.getString("wDev", "");
+    const userV = prefs.getString("wUser", "");
+    const passV = prefs.getString("wPass", "");
+    const ownerV = prefs.getString("wOwner", "");
+    const host = hostV != null ? hostV : "";
+    const dev = devV != null ? devV : "";
+    const user = userV != null ? userV : "";
+    const pass = passV != null ? passV : "";
+    const owner = ownerV != null ? ownerV : "";
+    if (host == "" || dev == "" || user == "" || pass == "") return false;
+    const port = prefs.getInt("wPort", 8084);
+    const isShare = prefs.getBoolean("wShare", false);
+    p408WidgetSending = true;
+    const job = new P408WidgetMqttJob(
+      ctx, host, port, dev, user, pass, owner, isShare, cmd, label,
+      false, null,
+      (ok: boolean, _msg: string) => {
+        p408WidgetSending = false;
+        onDone(ok);
+      }
+    );
+    job.start();
+    return true;
+  }
+
+  private finishWidgetAction(): void {
+    if (!this.widgetOnly) return;
+    try {
+      this.stopForeground(true);
+    } catch (e: Exception) {}
+    try {
+      this.stopSelf();
+    } catch (e: Exception) {}
+  }
+
+  override onDestroy(): void {
+    this.destroyFlag = true;
+    p408KeepAliveRunning = false;
+    p408BgSendWidgetBle = null;
+    this.clearPendingOffLockBackup();
+    this.stopBle("service_destroy");
+    try {
+      const ctx = UTSAndroid.getAppContext()!;
+      p408UpdateWidgetBgState(ctx, false, false, false, false);
+    } catch (e: Exception) {}
+    try {
+      this.stopForeground(true);
+    } catch (e: Exception) {
+      console.log("P408KeepAliveService stopForeground failed", e);
+    }
+    try {
+      const lock = this.wakeLock;
+      if (lock != null) {
+        lock.release();
+        this.wakeLock = null;
+      }
+    } catch (e: Exception) {
+      console.log("P408KeepAliveService wakelock release failed", e);
+    }
+    console.log("P408KeepAliveService onDestroy");
+  }
+
+  private startNotification(ctx: Context): void {
+    const channelId = "p408_passive_keepalive";
+    const manager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager;
+    this.notificationManager = manager;
+    const channel = new NotificationChannel(
+      channelId,
+      "无感入车后台服务",
+      NotificationManager.IMPORTANCE_LOW
+    );
+    channel.setDescription("标致408 后台无感入车保活通知");
+    manager.createNotificationChannel(channel);
+
+    const builder = new NotificationCompat.Builder(ctx, channelId);
+    builder.setContentTitle("标致408 后台无感保活");
+    builder.setContentText("正在原生后台保持蓝牙连接和无感入车，点击返回 APP");
+    builder.setSmallIcon(ctx.getApplicationInfo().icon);
+    builder.setOngoing(true);
+    builder.setAutoCancel(false);
+    builder.setWhen(System.currentTimeMillis());
+    builder.setPriority(NotificationCompat.PRIORITY_LOW);
+
+    try {
+      const launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+      if (launchIntent != null) {
+        launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        const pi = PendingIntent.getActivity(
+          ctx,
+          0,
+          launchIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        builder.setContentIntent(pi);
+      }
+    } catch (e: Exception) {
+      console.log("P408KeepAliveService pendingintent failed", e);
+    }
+
+    const notification = builder.build();
+    this.startForeground(40801, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+  }
+
+  private startWidgetNotification(ctx: Context): void {
+    const channelId = "p408_widget_cmd";
+    const manager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager;
+    this.notificationManager = manager;
+    const channel = new NotificationChannel(
+      channelId,
+      "桌面卡片控制",
+      NotificationManager.IMPORTANCE_LOW
+    );
+    channel.setDescription("标致408桌面卡片后台发送控制指令");
+    manager.createNotificationChannel(channel);
+    const builder = new NotificationCompat.Builder(ctx, channelId);
+    builder.setContentTitle("标致408 桌面卡片");
+    builder.setContentText("正在发送控制指令…");
+    builder.setSmallIcon(ctx.getApplicationInfo().icon);
+    builder.setOngoing(true);
+    builder.setAutoCancel(false);
+    builder.setWhen(System.currentTimeMillis());
+    builder.setPriority(NotificationCompat.PRIORITY_LOW);
+    const notification = builder.build();
+    this.startForeground(40802, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+  }
+
+  private getPrefs(): SharedPreferences {
+    return UTSAndroid.getAppContext()!.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+  }
+
+  private loadConfig(): void {
+    const prefs = this.getPrefs();
+    const macV = prefs.getString("mac", "");
+    const tokenV = prefs.getString("token", "");
+    const keyV = prefs.getString("pairKey", "");
+    this.mac = macV != null ? macV : "";
+    this.token = tokenV != null ? tokenV : "";
+    this.pairKey = keyV != null ? keyV : "";
+    const ownerV = prefs.getString("ownerToken", "");
+    this.ownerToken = ownerV != null ? ownerV : "";
+    this.threshold = prefs.getInt("threshold", -65);
+    this.connectTrigger = prefs.getBoolean("connectTrigger", false);
+    this.autoRetry = prefs.getBoolean("autoRetry", false);
+    this.carLock = prefs.getBoolean("carLock", true);
+    this.carRunning = prefs.getBoolean("carRunning", false);
+    this.passiveUnlocked = prefs.getBoolean("unlocked", false);
+    this.passiveWasNear = prefs.getBoolean("wasNear", false);
+    this.pendingOffLock = prefs.getBoolean("pendingOffLock", false);
+    p408BgToken = this.token;
+  }
+
+  private saveActive(active: boolean): void {
+    try {
+      const ed = this.getPrefs().edit();
+      ed.putBoolean("active", active);
+      ed.apply();
+    } catch (e: Exception) {}
+  }
+
+  private saveState(): void {
+    const connected = this.bleConnected ? 1 : 0;
+    const paired = this.blePaired ? 1 : 0;
+    const locked = this.carLock ? 1 : 0;
+    const unlocked = this.passiveUnlocked ? 1 : 0;
+    const near = this.passiveWasNear ? 1 : 0;
+    p408BgState = connected.toString() + "," + paired.toString() + "," + locked.toString() + "," + unlocked.toString() + "," + near.toString() + "," + this.lastRssi.toString() + "," + this.lastActionTs.toString() + "," + (this.carRunning ? 1 : 0) + "," + (this.pendingOffLock ? 1 : 0);
+    try {
+      const ed = this.getPrefs().edit();
+      ed.putBoolean("pendingOffLock", this.pendingOffLock);
+      ed.putBoolean("carLock", this.carLock);
+      ed.putBoolean("unlocked", this.passiveUnlocked);
+      ed.putBoolean("wasNear", this.passiveWasNear);
+      ed.putBoolean("connected", this.bleConnected);
+      ed.putBoolean("paired", this.blePaired);
+      ed.putInt("lastRssi", Math.round(this.lastRssi) as Int);
+      ed.putString("lastActionTs", this.lastActionTs.toString());
+      ed.putBoolean("carRunning", this.carRunning);
+      ed.putString("token", this.token);
+      ed.apply();
+    } catch (e: Exception) {}
+    try {
+      const ctx = UTSAndroid.getAppContext()!;
+      const ready = this.backgroundActive && this.bleConnected && this.blePaired;
+      // 这里只同步“蓝牙后台是否在线”；小组件的锁车/运行状态只在收到新鲜 BLE STATUS 或云端状态时更新，
+      // 避免后台缓存的旧 carLock 在重连/周期保存时覆盖 1.0.89 云端锁车回写的小组件状态
+      p408UpdateWidgetBgState(ctx, ready, false, this.carLock, this.carRunning);
+    } catch (e: Exception) {}
+  }
+
+  private startBle(autoConnect: boolean = false): void {
+    if (this.destroyFlag) return;
+    if (this.mac == "") {
+      console.warn("[P408BG] no saved MAC, backoff wait for app to configure");
+      p408BgLog("no saved MAC, wait app configure");
+      this.scheduleReconnectBackoff();
+      return;
+    }
+    if (this.bleConnected || this.connecting) return;
+    this.stopBgScan();
+    const ctx = UTSAndroid.getAppContext()!;
+    try {
+      const adapter = BluetoothAdapter.getDefaultAdapter();
+      if (adapter == null || !adapter.isEnabled()) {
+        p408BgLog("adapter off, wait retry auto=" + (autoConnect ? "1" : "0"));
+        this.scheduleReconnectBackoff();
+        return;
+      }
+      const dev = adapter.getRemoteDevice(this.mac);
+      if (dev == null) {
+        this.scheduleReconnectBackoff();
+        return;
+      }
+      this.connecting = true;
+      this.usingAutoConnect = autoConnect;
+      this.rxBuf = "";
+      this.authRetries = 0;
+      const cb = new P408GattCallback(this);
+      this.gattCallback = cb;
+      // 官方后台 BLE 推荐做法：
+      // 1) 靠近时先 autoConnect=false 直连拿快速结果；
+      // 2) 失败或离车断线后改用 autoConnect=true 的常驻 GATT，由系统蓝牙进程在后台负责扫描并等待设备出现。
+      //    该等待不受应用后台扫描限制/息屏限制，也不要加超时去关闭它，否则又只能靠应用自己扫描（息屏后会被系统拦截）。
+      const g = dev.connectGatt(ctx, autoConnect, cb, BluetoothDevice.TRANSPORT_LE);
+      this.gatt = g;
+      if (g == null) {
+        this.connecting = false;
+        this.usingAutoConnect = false;
+        this.scheduleReconnect(1500, true);
+        return;
+      }
+      console.log("[P408BG] connectGatt", this.mac, "auto=", autoConnect);
+      p408BgLog("connectGatt auto=" + (autoConnect ? "1" : "0") + " mac=" + this.mac.toUpperCase());
+      clearTimeout(this.connectTimer);
+      this.connectTimer = 0;
+      if (!autoConnect) {
+        this.connectTimer = setTimeout(() => {
+          if (!this.bleConnected) {
+            console.warn("[P408BG] connect timeout auto=", autoConnect);
+            p408BgLog("connect timeout auto=0");
+            this.closeGatt();
+            this.connecting = false;
+            this.scheduleReconnect(800, true);
+          }
+        }, 8000);
+      } else {
+        p408BgLog("autoConnect armed, wait car in range");
+      }
+    } catch (e: Exception) {
+      this.connecting = false;
+      this.usingAutoConnect = false;
+      console.warn("[P408BG] connectGatt failed", e);
+      p408BgLog("connectGatt failed: " + e);
+      this.scheduleReconnect(2000, true);
+    }
+  }
+
+  // 后台断线/离开范围后不再长期依赖 autoConnect 白名单等待；
+  // 按 Android 官方后台 BLE 指南使用带过滤条件的系统扫描（PendingIntent），
+  // 扫到车辆蓝牙后由系统唤醒服务，再用 autoConnect=false 直连，连接更快也更可控。
+  handleDirectScanFailed(errorCode: Int): void {
+    p408BgLog("direct scan failed code=" + errorCode);
+  }
+
+  handleDirectScanResult(result: ScanResult): void {
+    if (this.destroyFlag || !this.backgroundActive) return;
+    if (this.bleConnected || this.connecting) return;
+    try {
+      const dev = result.getDevice();
+      if (dev == null) return;
+      const addr = dev.getAddress();
+      if (addr == null) return;
+      const addrUp = addr.toUpperCase();
+      const rec = result.getScanRecord();
+      let nm = "";
+      if (rec != null) {
+        const n1 = rec.getDeviceName();
+        if (n1 != null) nm = n1;
+      }
+      if (nm == "") {
+        const n2 = dev.getName();
+        if (n2 != null) nm = n2;
+      }
+      if (this.scanSeenAddrs.indexOf("," + addrUp + ",") < 0 && this.scanSeenAddrs.length < 6000) {
+        this.scanSeenAddrs += addrUp + ",";
+        p408BgLog("scan seen " + addrUp + " rssi=" + result.getRssi() + " name=" + nm);
+      }
+      const low = nm.toLowerCase();
+      const nameHit = low != "" && (low.indexOf("air") >= 0 || low.indexOf("5101") >= 0 || low.indexOf("p408") >= 0 || low.indexOf("408") >= 0 || low.indexOf("zzz") >= 0);
+      const macHit = this.mac != "" && addrUp == this.mac.toUpperCase();
+      if (!nameHit && !macHit) return;
+      // 模块若是随机静态地址，断电/重启后会变；按广播名命中时同步更新 MAC，
+      // 后续 connectGatt 和前台保存的 bleAutoDeviceId 都以新地址为准。
+      if (this.mac.toUpperCase() != addrUp) {
+        p408BgLog("car MAC updated " + this.mac.toUpperCase() + " -> " + addrUp + " by " + (nameHit ? "name" : "mac"));
+        this.mac = addrUp;
+        try {
+          const ed = this.getPrefs().edit();
+          ed.putString("mac", addrUp);
+          ed.apply();
+        } catch (eSaveMac: Exception) {}
+      }
+      this.stopBgScan(true);
+      this.saveActive(true);
+      p408BgLog("device matched by direct bg scan, direct connect name=" + nm);
+      this.startBle(false);
+    } catch (e: Exception) {
+      p408BgLog("direct scan handle err: " + e);
+    }
+  }
+
+  private startBgScan(): void {
+    if (this.destroyFlag || !this.backgroundActive) return;
+    if (this.bleConnected || this.connecting || this.bgScanning) return;
+    if (this.mac == "") {
+      console.warn("[P408BG] no saved MAC, backoff wait for app to configure");
+      this.scheduleReconnectBackoff();
+      return;
+    }
+    const ctx = UTSAndroid.getAppContext()!;
+    try {
+      const adapter = BluetoothAdapter.getDefaultAdapter();
+      if (adapter == null || !adapter.isEnabled()) {
+        this.scheduleReconnectBackoff();
+        return;
+      }
+      const scanner: BluetoothLeScanner | null = adapter.getBluetoothLeScanner();
+      if (scanner == null) {
+        console.warn("[P408BG] no ble scanner, fallback autoConnect");
+        this.startBle(true);
+        return;
+      }
+      const filters = new ArrayList<ScanFilter>();
+      let macFilterOk = false;
+      try {
+        const macUpper = this.mac.toUpperCase();
+        if (macUpper != "") {
+          filters.add(new ScanFilter.Builder().setDeviceAddress(macUpper).build());
+          macFilterOk = true;
+        }
+      } catch (eMac: Exception) {
+        p408BgLog("mac filter invalid: " + this.mac);
+      }
+      // 有些手机/模块组合按 MAC 过滤收不到系统广播（地址表现或广播缓存差异），
+      // 同时加按模块名过滤作为兜底；匹配到后仍用已保存 MAC 直连，不会连错设备。
+      try {
+        filters.add(new ScanFilter.Builder().setDeviceName("Air5101S").build());
+        filters.add(new ScanFilter.Builder().setDeviceName("AIR5101S").build());
+      } catch (eName: Exception) {}
+      const settings = new ScanSettings.Builder()
+        .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+        .setReportDelay(0)
+        .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+        .build();
+      const scanIntent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+      scanIntent.setAction(P408_ACTION_DEVICE_FOUND);
+      const pi = PendingIntent.getForegroundService(
+        ctx,
+        40803,
+        scanIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+      );
+      if (pi == null) {
+        console.warn("[P408BG] scan pendingintent null, fallback autoConnect");
+        this.startBle(true);
+        return;
+      }
+      const ret = scanner.startScan(filters, settings, pi);
+      p408BgLog("startBgScan ret=" + ret + " mac=" + this.mac.toUpperCase() + " macFilter=" + (macFilterOk ? "1" : "0") + " filters=" + filters.size);
+      if (ret != 0) {
+        console.warn("[P408BG] scan start failed ret=", ret, "fallback autoConnect");
+        this.startBle(true);
+        return;
+      }
+      this.bgScanPendingIntent = pi;
+      this.bgScanning = true;
+      console.log("[P408BG] bg scan started", this.mac.toUpperCase());
+      p408BgLog("bg scan started");
+      // 第二路兜底：不带任何过滤器的低功耗扫描，由服务自己从结果里按 MAC/模块名匹配。
+      // 极少数机型/模块组合硬件过滤不命中（如广播名与扫描响应不一致），但模块实际仍在广播。
+      try {
+        const nearFilters = new ArrayList<ScanFilter>();
+        const nearIntent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+        nearIntent.setAction(P408_ACTION_DEVICE_NEAR);
+        const nearPi = PendingIntent.getForegroundService(
+          ctx,
+          P408_BG_NEAR_SCAN_REQUEST as Int,
+          nearIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        if (nearPi != null) {
+          const nearRet = scanner.startScan(nearFilters, settings, nearPi);
+          p408BgLog("startNearScan ret=" + nearRet);
+          if (nearRet == 0) {
+            this.bgNearScanPendingIntent = nearPi;
+            this.bgNearScanning = true;
+          }
+        }
+      } catch (eNearStart: Exception) {
+        p408BgLog("startNearScan failed: " + eNearStart);
+      }
+      // 服务存活时最可靠的一路：直接 ScanCallback 拿 ScanResult，可实时看到设备地址/名称，
+      // 模块随机地址变化时也能按广播名更新 MAC 后直连。
+      try {
+        const directCb = new P408ScanCallback(this);
+        this.directScanCallback = directCb;
+        scanner.startScan(new ArrayList<ScanFilter>(), settings, directCb);
+        p408BgLog("startDirectScan callback=1");
+      } catch (eDirect: Exception) {
+        p408BgLog("startDirectScan failed: " + eDirect);
+      }
+      clearTimeout(this.bgScanRefreshTimer);
+      this.bgScanRefreshTimer = setTimeout(() => {
+        this.bgScanRefreshTimer = 0;
+        if (this.backgroundActive && !this.bleConnected && this.bgScanning && !this.destroyFlag) {
+          console.log("[P408BG] bg scan refresh");
+          this.stopBgScan();
+          this.startBgScan();
+        }
+      }, 600000);
+    } catch (e: Exception) {
+      console.warn("[P408BG] bg scan failed, fallback autoConnect", e);
+      p408BgLog("bg scan failed: " + e);
+      this.bgScanning = false;
+      this.bgScanPendingIntent = null;
+      this.startBle(true);
+    }
+  }
+
+  private stopBgScan(force: boolean = false): void {
+    clearTimeout(this.bgScanRefreshTimer);
+    this.bgScanRefreshTimer = 0;
+    let pi = this.bgScanPendingIntent;
+    this.bgScanPendingIntent = null;
+    this.bgScanning = false;
+    let nearPi = this.bgNearScanPendingIntent;
+    this.bgNearScanPendingIntent = null;
+    this.bgNearScanning = false;
+    const directCb = this.directScanCallback;
+    this.directScanCallback = null;
+    if (pi == null && force) {
+      try {
+        const ctx = UTSAndroid.getAppContext()!;
+        const scanIntent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+        scanIntent.setAction(P408_ACTION_DEVICE_FOUND);
+        pi = PendingIntent.getForegroundService(
+          ctx,
+          40803,
+          scanIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+      } catch (e: Exception) {}
+    }
+    if (nearPi == null && force) {
+      try {
+        const ctx = UTSAndroid.getAppContext()!;
+        const nearIntent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+        nearIntent.setAction(P408_ACTION_DEVICE_NEAR);
+        nearPi = PendingIntent.getForegroundService(
+          ctx,
+          P408_BG_NEAR_SCAN_REQUEST as Int,
+          nearIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+      } catch (e: Exception) {}
+    }
+    try {
+      const adapter = BluetoothAdapter.getDefaultAdapter();
+      if (adapter != null && adapter.isEnabled()) {
+        const scanner = adapter.getBluetoothLeScanner();
+        if (scanner != null) {
+          if (pi != null) scanner.stopScan(pi);
+          if (nearPi != null) scanner.stopScan(nearPi);
+          if (directCb != null) scanner.stopScan(directCb);
+        }
+      }
+    } catch (e: Exception) {}
+  }
+
+  private scheduleReconnect(delayMs: number, _autoConnect: boolean = true): void {
+    if (this.destroyFlag || !this.backgroundActive) return;
+    if (this.reconnectTimer != 0) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = 0;
+      if (this.backgroundActive && !this.destroyFlag) {
+        // 后台断线/直连失败后一律挂系统 autoConnect 常驻等待，不让应用在后台自扫（息屏会被系统限制）
+        p408BgLog("reconnect -> autoConnect");
+        this.startBle(true);
+      }
+    }, delayMs);
+  }
+
+  // 未保存 MAC / 蓝牙关闭等“等待外部条件”场景指数退避（2s→30s），避免每 3 秒无限重试耗电
+  private scheduleReconnectBackoff(): void {
+    const d = this.retryDelay;
+    this.retryDelay = Math.min(30000, this.retryDelay * 2);
+    this.scheduleReconnect(d, true);
+  }
+
+  private closeGatt(): void {
+    this.stopRssiLoop();
+    this.stopHeartbeat();
+    this.clearAuthTimer();
+    clearTimeout(this.connectTimer);
+    this.connectTimer = 0;
+    this.writeBusy = false;
+    this.writeRetry = 0;
+    this.cmdQueue = [];
+    const g = this.gatt;
+    this.gatt = null;
+    this.writeChar = null;
+    this.notifyChar = null;
+    this.bleConnected = false;
+    this.blePaired = false;
+    this.connecting = false;
+    this.usingAutoConnect = false;
+    if (g != null) {
+      try { g.disconnect(); } catch (e: Exception) {}
+      try { g.close(); } catch (e: Exception) {}
+    }
+  }
+
+  private stopBle(reason: string): void {
+    console.log("[P408BG] stopBle", reason);
+    p408BgLog("stopBle " + reason);
+    this.backgroundActive = false;
+    this.stopBgScan();
+    clearTimeout(this.connectDelayTimer);
+    this.connectDelayTimer = 0;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = 0;
+    clearTimeout(this.leaveLockTimer);
+    this.leaveLockTimer = 0;
+    this.closeGatt();
+    this.nearCount = 0;
+    this.weakCount = 0;
+    this.filteredRssi = null;
+    this.saveState();
+  }
+
+  handleGattConnection(gatt: BluetoothGatt | null, status: Int, newState: Int): void {
+    if (this.destroyFlag) return;
+    if (gatt != null && this.gatt != null && gatt != this.gatt) {
+      try { gatt.disconnect(); } catch (e: Exception) {}
+      try { gatt.close(); } catch (e: Exception) {}
+      return;
+    }
+    if (newState == BluetoothProfile.STATE_CONNECTED) {
+      console.log("[P408BG] gatt connected auto=", this.usingAutoConnect);
+      p408BgLog("gatt connected auto=" + (this.usingAutoConnect ? "1" : "0"));
+      this.bleConnected = true;
+      this.connecting = false;
+      this.usingAutoConnect = false;
+      this.retryDelay = 1000;
+      clearTimeout(this.connectTimer);
+      this.connectTimer = 0;
+      clearTimeout(this.leaveLockTimer);
+      this.leaveLockTimer = 0;
+      try {
+        if (gatt != null) {
+          const started = gatt.discoverServices();
+          if (!started) {
+            console.warn("[P408BG] discoverServices returned false");
+            this.closeGatt();
+            this.scheduleReconnect(1200, true);
+            return;
+          }
+        }
+      } catch (e: Exception) {
+        this.closeGatt();
+        this.scheduleReconnect(2000, true);
+        return;
+      }
+      // 后台 autoConnect 重连后偶发 discoverServices 无回调：加看门狗，避免停在“已连接但未认证”不再重试
+      this.connectTimer = setTimeout(() => {
+        this.connectTimer = 0;
+        if (this.bleConnected && !this.blePaired && !this.destroyFlag) {
+          console.warn("[P408BG] service/auth timeout, reconnect");
+          this.closeGatt();
+          this.scheduleReconnect(1500, true);
+        }
+      }, 9000);
+      this.saveState();
+    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+      console.log("[P408BG] gatt disconnected status=", status);
+      const now = Date.now();
+      const hadRssi = this.filteredRssi != null;
+      const lastFiltered = hadRssi ? this.filteredRssi! : -127;
+      const rssiFresh = this.lastRssiTs > 0 && now - this.lastRssiTs <= 8000;
+      const lastRaw = rssiFresh ? this.lastRssi : -127;
+      // 开启无感后解锁成功的 25 秒保护期内也会断链：原逻辑此时直接 leave=none 并清掉 passiveWasNear，
+      // 如果手机没再重连就永远不锁车。现改为保护期内断连保留曾靠近状态，把确认锁车延到保护期结束后再 4 秒。
+      const canLeave = this.passiveWasNear && !this.carLock;
+      const inHold = now < this.leaveHoldUntil;
+      const weakDrop = hadRssi && (lastFiltered <= this.threshold || lastRaw <= this.threshold);
+      const holdCandidate = canLeave && inHold;
+      const leavePending = canLeave && !inHold && weakDrop;
+      const dropCandidate = canLeave && !inHold && !weakDrop;
+      p408BgLog("gatt disconnected status=" + status + " near=" + (this.passiveWasNear ? "1" : "0") + " lock=" + (this.carLock ? "1" : "0") + " rssi=" + this.lastRssi + " filt=" + lastFiltered + " leave=" + (holdCandidate ? "hold" : (leavePending ? "weak" : (dropCandidate ? "fallback" : "none"))));
+      this.closeGatt();
+      // 已解锁且曾靠近时异常断链（含保护期内），保留被动靠近标记，直到真正锁车或重连后读到近场 RSSI；
+      // 否则重连会把“曾靠近”清掉，明明已经走远却不再触发无感锁车
+      this.passiveWasNear = canLeave;
+      this.filteredRssi = null;
+      this.nearCount = 0;
+      this.weakCount = 0;
+      this.saveState();
+      this.scheduleReconnect(800, true);
+      if (leavePending || dropCandidate || holdCandidate) {
+        // 延迟确认没有重连再发；统一走 lock_after_stop，由固件按实际熄火状态决定即时锁或等熄火补锁
+        clearTimeout(this.leaveLockTimer);
+        let confirmMs: number = leavePending ? 4000 : 9000;
+        let leaveReason = leavePending ? "weak" : "fallback";
+        if (holdCandidate) {
+          confirmMs = Math.max(4000, this.leaveHoldUntil - now + 4000);
+          leaveReason = "hold";
+        }
+        this.leaveLockTimer = setTimeout(() => {
+          this.leaveLockTimer = 0;
+          if (!this.bleConnected && !this.carLock && !this.pendingOffLock && this.backgroundActive) {
+            p408BgLog("leave lock fire reason=" + leaveReason + " rssi=" + this.lastRssi + " filt=" + lastFiltered);
+            this.armPendingOffLock();
+          }
+        }, confirmMs);
+      }
+    }
+  }
+
+  handleServicesDiscovered(gatt: BluetoothGatt | null, status: Int): void {
+    p408BgLog("services discovered status=" + status);
+    if (gatt == null || status != BluetoothGatt.GATT_SUCCESS) {
+      console.warn("[P408BG] discover services failed", status);
+      this.closeGatt();
+      this.scheduleReconnect(1200);
+      return;
+    }
+    try {
+      const services = gatt.getServices();
+      let writeCh: BluetoothGattCharacteristic | null = null;
+      let notifyCh: BluetoothGattCharacteristic | null = null;
+      let svcCount = 0;
+      if (services != null) {
+        svcCount = services.size;
+        // 与页面 JS 的 getBleServices 保持同一选择规则：在同一个服务内取写特征和通知特征，
+        // 不能全局各取第一个，否则写和通知落到不同服务时认证回复收不到。
+        for (let i = 0; i < services.size; i++) {
+          const svc = services.get(i as Int);
+          const chars = svc.getCharacteristics();
+          if (chars == null) continue;
+          let w: BluetoothGattCharacteristic | null = null;
+          let n: BluetoothGattCharacteristic | null = null;
+          for (let j = 0; j < chars.size; j++) {
+            const ch = chars.get(j as Int);
+            const props = ch.getProperties();
+            if (w == null && ((props & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 || (props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)) {
+              w = ch;
+            }
+            if (n == null && ((props & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 || (props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0)) {
+              n = ch;
+            }
+          }
+          if (w != null) {
+            writeCh = w;
+            notifyCh = n;
+            break;
+          }
+        }
+      }
+      p408BgLog("chars svc=" + svcCount + " write=" + (writeCh != null ? "1" : "0") + " notify=" + (notifyCh != null ? "1" : "0"));
+      if (writeCh == null) {
+        console.warn("[P408BG] no writable characteristic");
+        this.closeGatt();
+        this.scheduleReconnect(3000);
+        return;
+      }
+      this.writeChar = writeCh;
+      this.notifyChar = notifyCh;
+      if (notifyCh != null) {
+        gatt.setCharacteristicNotification(notifyCh, true);
+        const desc = notifyCh.getDescriptor(UUID.fromString(P408_CCC_DESC));
+        if (desc != null) {
+          desc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+          const wr = gatt.writeDescriptor(desc);
+          p408BgLog("cccd write ret=" + wr);
+          // 不能在这里再用定时器提前发认证：CCCD 写未回调前 GATT 通道忙，writeCharacteristic 会返回 false，
+          // 连续硬写还会把链路拖成 status=133 / 断连（1.0.82 日志 14:02:05~14:02:11）。
+          // 认证统一等 handleDescriptorWrite 回调成功后再发；写失败则由回调直接重连。
+          return;
+        }
+      }
+      setTimeout(() => {
+        if (this.bleConnected && !this.blePaired) this.sendAuth();
+      }, 500);
+    } catch (e: Exception) {
+      console.warn("[P408BG] setup chars failed", e);
+      p408BgLog("setup chars failed: " + e);
+      this.closeGatt();
+      this.scheduleReconnect(2500);
+    }
+  }
+
+  handleDescriptorWrite(_gatt: BluetoothGatt | null, status: Int): void {
+    console.log("[P408BG] descriptor write", status);
+    p408BgLog("cccd callback status=" + status);
+    if (status != BluetoothGatt.GATT_SUCCESS) {
+      // CCCD 写失败说明这条 GATT 链路已经异常（常见 133），别再往上面写认证，直接重建
+      p408BgLog("cccd failed, reconnect");
+      this.closeGatt();
+      this.scheduleReconnect(1200, true);
+      return;
+    }
+    setTimeout(() => {
+      if (this.bleConnected && !this.blePaired) this.sendAuth();
+    }, 300);
+  }
+
+  handleCharacteristicWrite(_characteristic: BluetoothGattCharacteristic | null, status: Int): void {
+    const cmd = this.lastWriteCmd;
+    this.writeBusy = false;
+    this.writeRetry = 0;
+    if (cmd != "ping" && cmd != "") p408BgLog("writeDone cmd=" + cmd + " status=" + status);
+    if (cmd == "unlock" && status != BluetoothGatt.GATT_SUCCESS) {
+      // 解锁写入没被链路层确认：撤销“已解锁”标记，允许下一次靠近采样重试
+      this.passiveUnlocked = false;
+      this.unlockFailed = true;
+      this.unlockCooldownUntil = Date.now() + 1500;
+    }
+    // 串行发下一条（心跳和控制指令都走这里）
+    setTimeout(() => { this.drainCmdQueue(); }, 30);
+  }
+
+  handleBleCharacteristic(characteristic: BluetoothGattCharacteristic | null): void {
+    if (characteristic == null) return;
+    try {
+      const text = characteristic.getStringValue(0);
+      if (text != null && text != "") this.handleBleText(text);
+    } catch (e: Exception) {}
+  }
+
+  private handleBleText(text: string): void {
+    this.rxBuf += text;
+    while (true) {
+      const idx = this.rxBuf.indexOf("\n");
+      if (idx < 0) break;
+      const line = this.rxBuf.substring(0, idx).trim();
+      this.rxBuf = this.rxBuf.substring(idx + 1);
+      if (line == "") continue;
+      console.log("[P408BG] BLE:", line);
+      if (line.indexOf("STATUS ") !== 0) {
+        p408BgLog("BLE " + (line.indexOf("OK:PAIRED") === 0 ? "OK:PAIRED" : line));
+      }
+      if (line.indexOf("STATUS ") === 0) {
+        this.applyBleStatusLine(line);
+      } else if (line.indexOf("OK:PAIRED ") === 0) {
+        const tok = line.substring(10).trim();
+        if (tok != "") {
+          this.token = tok;
+          p408BgToken = tok;
+        }
+        this.onAuthed();
+      } else if (line.indexOf("OK:AUTH") >= 0) {
+        this.onAuthed();
+      } else if (line == "ERR:AUTH") {
+        if (this.token != "") {
+          this.token = "";
+          p408BgToken = "";
+          this.saveState();
+          this.sendAuth();
+        } else {
+          this.authRetries++;
+          if (this.authRetries <= 5) this.sendAuth();
+        }
+      } else if (line == "ERR:NOT_PAIRED") {
+        this.blePaired = false;
+        this.sendAuth();
+      } else if (line == "ERR:AUTH_LOCK") {
+        console.warn("[P408BG] auth locked, retry later");
+        clearTimeout(this.authTimer);
+        this.authTimer = setTimeout(() => {
+          if (this.bleConnected && !this.blePaired) this.sendAuth();
+        }, 61000);
+      }
+    }
+  }
+
+  private applyBleStatusLine(line: string): void {
+    try {
+      let newLock = this.carLock;
+      let newRun = this.carRunning;
+      const wasRun = this.carRunning;
+      const lockIdx = line.indexOf("lock=");
+      if (lockIdx >= 0) {
+        newLock = line.substring(lockIdx + 5, lockIdx + 6) == "1";
+        // 无感解锁指令刚发出时，可能先收到解锁前的旧 lock=1 状态，避免清掉本轮靠近/已解锁标记
+        if (newLock && Date.now() < this.unlockCooldownUntil) newLock = this.carLock;
+      }
+      const runIdx = line.indexOf("run=");
+      if (runIdx >= 0) newRun = line.substring(runIdx + 4, runIdx + 5) == "1";
+      const pendIdx = line.indexOf("pend=");
+      const pend = pendIdx >= 0 && line.substring(pendIdx + 5, pendIdx + 6) == "1";
+      if (pend && this.pendingOffLock) {
+        // 固件已收到待熄火锁车请求，取消蓝牙无应答的云端兜底
+        this.pendingOffLockAcked = true;
+        this.clearPendingOffLockBackup();
+      }
+      if (pendIdx >= 0 && !pend && !newLock && this.pendingOffLock && this.pendingOffLockAcked) {
+        // 固件之前已确认待锁、现在上报 pend=0（例如其他端取消）：清掉本机残留待锁；
+        // lock=1 的情况交给下面的锁车状态处理，避免丢掉“待锁已执行完成”的判断
+        this.pendingOffLock = false;
+        this.pendingOffLockAttempt = 0;
+        this.pendingOffLockAcked = false;
+        this.clearPendingOffLockBackup();
+        this.saveState();
+      }
+      let changed = false;
+      if (newLock != this.carLock || newRun != this.carRunning || (this.lastUnlockSentTs > 0 && Date.now() - this.lastUnlockSentTs < 12000)) {
+        p408BgLog("status rx lock=" + (newLock ? "1" : "0") + " run=" + (newRun ? "1" : "0") + " rssi=" + this.lastRssi);
+      }
+      if (newLock != this.carLock) {
+        this.carLock = newLock;
+        changed = true;
+        if (newLock) {
+          const hadPending = this.pendingOffLock;
+          this.pendingOffLock = false;
+          this.pendingOffLockAttempt = 0;
+          this.pendingOffLockAcked = false;
+          this.clearPendingOffLockBackup();
+          clearTimeout(this.leaveLockTimer);
+          this.leaveLockTimer = 0;
+          this.nearCount = 0;
+          this.weakCount = 0;
+          if (hadPending) {
+            // 无感离开的待锁已执行完成：清掉本轮状态，后续靠近可再次正常解锁
+            this.passiveUnlocked = false;
+            this.passiveWasNear = false;
+          } else {
+            const rssiNow = this.isNearNow();
+            if (rssiNow) {
+              // 人就在车旁手动/4G 锁车：抑制本轮自动解锁，离开过再靠近才重新解锁
+              this.passiveUnlocked = true;
+              this.passiveWasNear = false;
+            } else {
+              this.passiveUnlocked = false;
+              this.passiveWasNear = false;
+            }
+          }
+        } else {
+          // 固件上报已解锁：只有本机当前确实在近场才记为“本轮已靠近”；
+          // 手机在远处时钥匙/他人解锁不能触发 4 秒后自动锁车
+          if (this.pendingOffLock) {
+            this.pendingOffLock = false;
+            this.pendingOffLockAttempt = 0;
+            this.pendingOffLockAcked = false;
+            this.clearPendingOffLockBackup();
+            clearTimeout(this.leaveLockTimer);
+            this.leaveLockTimer = 0;
+          }
+          this.passiveUnlocked = true;
+          this.passiveWasNear = this.isNearNow();
+          this.weakCount = 0;
+          this.nearConfirmCount = 0;
+        }
+      }
+      if (newRun != this.carRunning) {
+        this.carRunning = newRun;
+        changed = true;
+      }
+      if (changed) this.saveState();
+      // 收到真实 BLE STATUS 才把锁车/运行状态写回小组件（覆盖 saveState 不再写小组件锁车状态的限制）
+      if (lockIdx >= 0 || runIdx >= 0) {
+        try {
+          const ctx = UTSAndroid.getAppContext()!;
+          const ready = this.backgroundActive && this.bleConnected && this.blePaired;
+          p408UpdateWidgetBgState(ctx, ready, true, this.carLock, this.carRunning);
+        } catch (e: Exception) {}
+      }
+      if (wasRun && !newRun && this.pendingOffLock && !this.pendingOffLockAcked
+          && !this.carLock && !this.destroyFlag && this.backgroundActive) {
+        // 曾经在启动/熄火流程中未被固件受理的待锁请求，在真正熄火后补发一次
+        setTimeout(() => {
+          if (this.pendingOffLock && !this.pendingOffLockAcked && !this.carLock && !this.destroyFlag && this.backgroundActive) {
+            this.sendPendingOffLockCommand();
+          }
+        }, 600);
+      }
+    } catch (e: Exception) {
+      console.warn("[P408BG] parse STATUS failed", e);
+    }
+  }
+
+  private currentAuthKey(): string {
+    if (this.token != "") return this.token;
+    return this.pairKey;
+  }
+
+  private clearAuthTimer(): void {
+    if (this.authTimer != 0) {
+      clearTimeout(this.authTimer);
+      this.authTimer = 0;
+    }
+  }
+
+  private sendAuth(): void {
+    if (!this.bleConnected || this.blePaired) return;
+    const key = this.currentAuthKey();
+    if (key == "") {
+      p408BgLog("sendAuth skipped: empty key");
+      return;
+    }
+    // 统一发送不带指纹的两段认证行：当前固件不校验指纹，旧固件也不识别带空格的第三段，
+    // 否则旧固件下后台反复认证失败→断连→重连，表现为打开 APP 提示“重新配对蓝牙”、无感失效。
+    const sent = this.sendCmd("auth " + key);
+    p408BgLog("sendAuth keyLen=" + key.length + " sent=" + (sent ? "1" : "0"));
+    this.clearAuthTimer();
+    this.authTimer = setTimeout(() => {
+      this.authTimer = 0;
+      if (this.bleConnected && !this.blePaired && this.authRetries < 5) {
+        this.authRetries++;
+        this.sendAuth();
+      } else if (this.bleConnected && !this.blePaired) {
+        p408BgLog("auth no reply, reconnect");
+        this.closeGatt();
+        this.scheduleReconnect(2500);
+      }
+    }, 1600);
+  }
+
+  private onAuthed(): void {
+    this.blePaired = true;
+    this.clearAuthTimer();
+    clearTimeout(this.connectTimer);
+    this.connectTimer = 0;
+    console.log("[P408BG] authed");
+    p408BgLog("authed lock=" + (this.carLock ? "1" : "0") + " unlocked=" + (this.passiveUnlocked ? "1" : "0") + " trigger=" + (this.connectTrigger ? "1" : "0") + " threshold=" + this.threshold);
+    // 车辆已锁时无需保留旧的靠近状态；车辆未锁时保留交接/断线前记录的“曾靠近”，
+    // 否则后台刚重连成功就把状态清掉，用户接着走远也不会再累计弱信号，无感锁车必定丢失
+    if (this.carLock) this.passiveWasNear = false;
+    this.filteredRssi = null;
+    this.nearCount = 0;
+    this.nearConfirmCount = 0;
+    this.weakCount = 0;
+    this.unlockFailed = false;
+    this.authRetries = 0;
+    this.saveState();
+    this.startHeartbeat();
+    this.startRssiLoop();
+    if (this.pendingOffLock) {
+      // 重连后等待 1.5 秒再补发：给靠近 RSSI 留出取消待锁的时间，避免用户回来时误锁
+      setTimeout(() => {
+        if (this.pendingOffLock && !this.carLock && !this.destroyFlag && this.backgroundActive) {
+          this.sendPendingOffLockCommand();
+        }
+      }, 1500);
+    }
+    if (this.connectTrigger && !this.passiveUnlocked && this.carLock) {
+      this.triggerUnlock();
+    }
+  }
+
+  private sendCmd(cmd: string): boolean {
+    const g = this.gatt;
+    const ch = this.writeChar;
+    if (g == null || ch == null || !this.bleConnected) return false;
+    // 心跳只保活：已有写操作在途或队列里有控车指令时直接丢弃，绝不插队
+    if (cmd == "ping") {
+      if (this.writeBusy || this.cmdQueue.length > 0) return true;
+    }
+    if (this.cmdQueue.length >= 12) return false;
+    this.cmdQueue.push(cmd);
+    this.drainCmdQueue();
+    return true;
+  }
+
+  private drainCmdQueue(): void {
+    if (this.writeBusy || this.destroyFlag) return;
+    if (!this.bleConnected) return;
+    const g = this.gatt;
+    const ch = this.writeChar;
+    if (g == null || ch == null) return;
+    if (this.cmdQueue.length == 0) return;
+    const qcmd = this.cmdQueue.shift();
+    if (qcmd == null) return;
+    const cmd = qcmd as string;
+    try {
+      // 与页面 JS 一致：控车/认证指令在特征支持普通写时用“有响应写”，
+      // 只有特征仅支持 writeNoResponse 时才退化为无响应写；心跳 ping 可用无响应写。
+      // 原逻辑只要特征带 WRITE_NO_RESPONSE 就选无响应写，writeDone 立刻回 0 并不代表模块真收到，
+      // 连续写入时模块 UART 可能丢包，表现为 unlock 显示发送成功但车不动。
+      const props = ch.getProperties();
+      const hasWrite = (props & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0;
+      const hasNoResp = (props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0;
+      let wt = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+      if (!hasWrite && hasNoResp) wt = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+      if (cmd == "ping" && hasNoResp) wt = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+      ch.setWriteType(wt);
+      ch.setValue(cmd + "\n");
+      this.lastWriteCmd = cmd.indexOf("auth ") === 0 ? "auth" : cmd;
+      const ok = g.writeCharacteristic(ch);
+      console.log("[P408BG] cmd", cmd, ok);
+      if (ok) {
+        this.writeBusy = true;
+        this.writeRetry = 0;
+        if (cmd != "ping" && cmd.indexOf("auth ") !== 0) {
+          p408BgLog("cmd sent " + cmd + " wt=" + (wt == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT ? "resp" : "noResp"));
+        }
+      } else {
+        //  momentarily busy（如 RSSI 读取占用）：放回队首稍后重试，最多 8 次
+        this.cmdQueue.unshift(cmd);
+        this.writeRetry++;
+        if (this.writeRetry <= 8) {
+          setTimeout(() => { this.drainCmdQueue(); }, 80);
+        } else {
+          this.cmdQueue.shift();
+          this.writeRetry = 0;
+          if (cmd != "ping" && cmd.indexOf("auth ") !== 0) p408BgLog("cmd busy drop " + cmd);
+        }
+      }
+    } catch (e: Exception) {
+      this.writeBusy = false;
+      console.warn("[P408BG] sendCmd failed", e);
+      if (cmd != "ping" && cmd.indexOf("auth ") !== 0) p408BgLog("cmd err " + cmd + ": " + e);
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.bleConnected && this.blePaired && !this.destroyFlag) {
+        this.sendCmd("ping");
+      }
+    }, 5000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer != 0) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = 0;
+    }
+  }
+
+  // 读到 RSSI 就用 300ms；已解锁后主要任务是监测离开（4 秒时间窗），降到 1 秒足够；
+  // 读不到 RSSI 时降到 2 秒
+  private rssiNextDelay(): number {
+    if (!this.bleConnected || !this.blePaired) return 2000;
+    if (this.lastRssiTs <= 0) return 2000;
+    if (this.passiveUnlocked) return 1000;
+    return 300;
+  }
+
+  private startRssiLoop(): void {
+    this.stopRssiLoop();
+    this.rssiLoopOn = true;
+    this.scheduleRssi(100);
+  }
+
+  private scheduleRssi(delay: number): void {
+    if (!this.rssiLoopOn) return;
+    if (this.rssiTimer != 0) {
+      clearTimeout(this.rssiTimer);
+      this.rssiTimer = 0;
+    }
+    this.rssiTimer = setTimeout(() => {
+      this.rssiTimer = 0;
+      if (!this.rssiLoopOn) return;
+      if (!this.bleConnected || !this.blePaired) return;
+      const g = this.gatt;
+      if (g != null) {
+        try { g.readRemoteRssi(); } catch (e: Exception) {}
+      }
+      this.scheduleRssi(this.rssiNextDelay());
+    }, delay);
+  }
+
+  private stopRssiLoop(): void {
+    this.rssiLoopOn = false;
+    if (this.rssiTimer != 0) {
+      clearTimeout(this.rssiTimer);
+      this.rssiTimer = 0;
+    }
+  }
+
+  private isNearNow(): boolean {
+    return this.lastRssi >= this.threshold && this.lastRssiTs > 0 && Date.now() - this.lastRssiTs <= 5000;
+  }
+
+  handleRemoteRssi(rssi: Int, status: Int): void {
+    if (status != BluetoothGatt.GATT_SUCCESS || !this.bleConnected || !this.blePaired) return;
+    if (rssi >= 0) return;
+    const raw = rssi;
+    this.lastRssi = raw;
+    this.lastRssiTs = Date.now();
+    let filtered: number = raw;
+    if (this.filteredRssi != null) {
+      const old = this.filteredRssi!;
+      filtered = Math.round(old * 0.6 + raw * 0.4);
+      // 走近时更快跟随，避免平滑滤波把无感解锁拖慢
+      const diff = raw - old;
+      if (diff >= 4 || Math.abs(diff) >= 8) filtered = raw;
+    }
+    this.filteredRssi = filtered;
+    const now = Date.now();
+    const near = filtered >= this.threshold;
+    const rawNear = raw >= this.threshold;
+    const nearNow = near || rawNear;
+    if (nearNow) {
+      this.passiveWasNear = true;
+      this.nearConfirmCount++;
+      if (this.nearConfirmCount >= 3 && this.pendingOffLock) {
+        // 离开后的待锁需连续 3 拍回到近场才取消，避免刚走远时单拍 RSSI 波动误取消待熄火锁车
+        this.cancelPendingOffLock("near");
+        if (!this.carLock) {
+          this.passiveUnlocked = true;
+          this.passiveWasNear = true;
+          this.nearCount = 0;
+          this.unlockFailed = false;
+          this.saveState();
+        }
+      }
+    } else {
+      this.nearConfirmCount = 0;
+    }
+
+    if (!this.passiveUnlocked) {
+      if (this.connectTrigger) {
+        if (this.unlockFailed && this.autoRetry && nearNow) {
+          this.nearCount++;
+          this.triggerUnlock();
+        } else {
+          this.nearCount = 0;
+        }
+      } else if (!nearNow) {
+        // 离开解锁区：复位本轮失败状态，下一次靠近可以按策略重新尝试
+        this.nearCount = 0;
+        this.unlockFailed = false;
+      } else if (!this.unlockFailed || this.autoRetry) {
+        // 激进策略：任一采样达到标定阈值立即解锁，不再等待连续两拍
+        this.nearCount++;
+        this.triggerUnlock();
+      } else {
+        // 已关闭“失败自动重试”：同一次靠近失败后不再反复发解锁
+        this.nearCount = 0;
+      }
+    } else {
+      this.nearCount = 0;
+    }
+
+    if (this.passiveWasNear) {
+      if (now < this.leaveHoldUntil) {
+        // 解锁后的走近保护期：RSSI 抖动不累计离开，等手机真正走到车边再开始监测离开
+        this.weakCount = 0;
+      } else {
+        const lockRssi = this.threshold - 8;
+        if (filtered <= lockRssi) {
+          this.weakCount++;
+          // 所需采样次数 = 4 秒 / 当前采样间隔：采样放宽到 1 秒后仍是约 4 秒确认离开，
+          // 不会出现「采样变慢导致走远半分钟还没锁车」
+          const needWeak = Math.max(3, Math.round(4000 / this.rssiNextDelay()));
+          if (this.weakCount >= needWeak) {
+            p408BgLog("leave weak trigger rssi=" + this.lastRssi + " filt=" + filtered);
+            if (this.carLock) {
+              this.passiveUnlocked = false;
+              this.passiveWasNear = false;
+              this.nearCount = 0;
+              this.weakCount = 0;
+              this.saveState();
+            } else {
+              // 离开不再依赖 carRunning 缓存做分叉：统一交给固件 lock_after_stop，
+              // 已熄火立即锁，仍在运行则等熄火确认后只锁一次
+              this.armPendingOffLock();
+              this.passiveUnlocked = false;
+              this.passiveWasNear = false;
+              this.nearCount = 0;
+              this.weakCount = 0;
+              this.saveState();
+            }
+          }
+        } else {
+          this.weakCount = 0;
+        }
+      }
+    }
+    if (now - this.lastStateSaveTs >= 3000) {
+      this.lastStateSaveTs = now;
+      this.saveState();
+    }
+  }
+
+  private armPendingOffLock(): void {
+    this.pendingOffLock = true;
+    this.pendingOffLockAttempt = 0;
+    this.pendingOffLockAcked = false;
+    this.nearConfirmCount = 0;
+    this.saveState();
+    this.sendPendingOffLockCommand();
+  }
+
+  private sendPendingOffLockCloud(): void {
+    if (!this.pendingOffLock) return;
+    if (this.pendingOffLockSending) return;
+    this.pendingOffLockSending = true;
+    p408BgLog("lock cloud send cmd=lock_after_stop");
+    const started = this.sendCloudCommand("lock_after_stop", "待熄火锁车", (ok: boolean) => {
+      this.pendingOffLockSending = false;
+      p408BgLog("lock cloud ack ok=" + (ok ? "1" : "0"));
+      if (ok) {
+        this.pendingOffLockAttempt = 0;
+        console.log("[P408BG] pendingOffLock sent by cloud");
+        // 云端兜底锁车没有 BLE STATUS 回写：显示“锁车中…”并轮询云端真实状态，
+        // 直到 car_lock=true 或超时，避免锁车未完成时读到旧 car_lock=false 又把“已锁车”翻回“已解锁”
+        try {
+          const ctx = UTSAndroid.getAppContext()!;
+          const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+          const ed = prefs.edit();
+          ed.putBoolean("lockPending", true);
+          ed.apply();
+          p408WidgetSyncGen++;
+          const gen = p408WidgetSyncGen;
+          if (p408WidgetSyncTimer != 0) {
+            clearTimeout(p408WidgetSyncTimer);
+            p408WidgetSyncTimer = 0;
+          }
+          p408WidgetUpdateAllSafe(ctx);
+          p408BgLog("lock cloud widget pending=1");
+          p408WidgetSyncTimer = setTimeout(() => {
+            try {
+              p408WidgetPollCloudLock(ctx, gen, 1);
+            } catch (e2: Exception) {}
+          }, 2000);
+        } catch (e: Exception) {}
+        return;
+      }
+      this.retryPendingOffLockCloud();
+    });
+    if (!started) {
+      p408BgLog("lock cloud start failed");
+      this.pendingOffLockSending = false;
+      this.retryPendingOffLockCloud();
+    }
+  }
+
+  private sendPendingOffLockCommand(): void {
+    if (!this.pendingOffLock) return;
+    // 蓝牙在线优先走蓝牙；若固件未在 1.8 秒内回 STATUS pend=1（写入失败/丢包），
+    // 自动补发一次云端 lock_after_stop。固件有 15 秒去重窗口，不会二次锁车。
+    if (this.bleConnected && this.blePaired) {
+      if (this.sendCmd("lock_after_stop")) {
+        this.pendingOffLockAttempt = 0;
+        console.log("[P408BG] pendingOffLock sent by BLE");
+        this.clearPendingOffLockBackup();
+        this.pendingOffLockBackupTimer = setTimeout(() => {
+          this.pendingOffLockBackupTimer = 0;
+          if (this.pendingOffLock && !this.carLock && !this.destroyFlag && this.backgroundActive) {
+            console.log("[P408BG] pendingOffLock BLE no ack, cloud backup");
+            this.sendPendingOffLockCloud();
+          }
+        }, 1800);
+        return;
+      }
+    }
+    this.sendPendingOffLockCloud();
+  }
+
+  private clearPendingOffLockBackup(): void {
+    if (this.pendingOffLockBackupTimer != 0) {
+      clearTimeout(this.pendingOffLockBackupTimer);
+      this.pendingOffLockBackupTimer = 0;
+    }
+  }
+
+  private retryPendingOffLockCloud(): void {
+    if (!this.pendingOffLock || !this.backgroundActive) return;
+    if (this.pendingOffLockAttempt >= 2) {
+      p408BgLog("lock cloud retry exhausted attempt=" + this.pendingOffLockAttempt);
+      return;
+    }
+    this.pendingOffLockAttempt++;
+    p408BgLog("lock cloud retry attempt=" + this.pendingOffLockAttempt);
+    setTimeout(() => {
+      if (this.pendingOffLock && !this.destroyFlag && this.backgroundActive) {
+        this.sendPendingOffLockCommand();
+      }
+    }, 2000);
+  }
+
+  private cancelPendingOffLock(reason: string): void {
+    if (!this.pendingOffLock) return;
+    this.pendingOffLock = false;
+    this.pendingOffLockAttempt = 0;
+    this.pendingOffLockSending = false;
+    this.pendingOffLockAcked = false;
+    this.clearPendingOffLockBackup();
+    this.saveState();
+    console.log("[P408BG] cancel pendingOffLock:", reason);
+    if (this.bleConnected && this.blePaired) {
+      if (this.sendCmd("cancel_lock_after_stop")) return;
+    }
+    this.sendCloudCommand("cancel_lock_after_stop", "取消待熄火锁车", (_ok: boolean) => {});
+  }
+
+  private triggerUnlock(): void {
+    if (!this.bleConnected || !this.blePaired) return;
+    if (this.passiveUnlocked) return;
+    // 车辆本来就是解锁状态（例如行驶中离开后返回）：不重复下发解锁，只取消待熄火锁车并记录为已解锁
+    if (!this.carLock) {
+      if (this.pendingOffLock && this.nearConfirmCount < 3) return;
+      if (this.pendingOffLock) this.cancelPendingOffLock("approach");
+      this.passiveUnlocked = true;
+      this.passiveWasNear = this.isNearNow();
+      this.nearCount = 0;
+      this.unlockFailed = false;
+      this.saveState();
+      return;
+    }
+    if (Date.now() < this.unlockCooldownUntil) return;
+    if (this.pendingOffLock) {
+      // 解锁指令本身会由固件取消待熄火锁车；这里只清本地状态和补发定时器，避免连续两次 BLE 写入冲突
+      this.pendingOffLock = false;
+      this.pendingOffLockAttempt = 0;
+      this.pendingOffLockAcked = false;
+      this.clearPendingOffLockBackup();
+    }
+    const ok = this.sendCmd("unlock");
+    this.nearCount = 0;
+    p408BgLog("triggerUnlock write=" + (ok ? "1" : "0") + " rssi=" + this.lastRssi + " hold=25s");
+    if (ok) {
+      this.passiveUnlocked = true;
+      // 连接就触发可能在远处认证成功，不能无条件记为已靠近，否则 4 秒后会立即被离开逻辑锁回去
+      this.passiveWasNear = this.isNearNow();
+      this.carLock = false;
+      this.nearCount = 0;
+      this.weakCount = 0;
+      this.unlockFailed = false;
+      // 解锁后 25 秒内不因弱信号触发离开锁车：无感解锁常在阈值附近触发，手机还在走近，
+      // RSSI 一抖就会被误判离开并立即 lock_after_stop，表现为“后台解锁又马上自己锁上”
+      this.leaveHoldUntil = Date.now() + 25000;
+      // 只需短暂忽略解锁前生成的旧 lock=1 状态，避免把随后真实的手动锁车状态也吞掉
+      this.unlockCooldownUntil = Date.now() + 1500;
+      this.lastUnlockSentTs = Date.now();
+      this.lastActionTs = Date.now();
+      this.pendingOffLock = false;
+    } else {
+      this.unlockFailed = true;
+      // 写入失败后同样加节流，避免每 300ms 采样都重复下发解锁指令
+      this.unlockCooldownUntil = Date.now() + 1500;
+    }
+    this.saveState();
+  }
+}
+
+export function startP408KeepAlive(): boolean {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const intent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+    intent.setAction(P408_ACTION_KEEP_ALIVE);
+    ctx.startForegroundService(intent);
+    return true;
+  } catch (e: Exception) {
+    console.log("startP408KeepAlive failed", e);
+    return false;
+  }
+}
+
+export function stopP408KeepAlive(): boolean {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putBoolean("active", false);
+    // 解绑/被踢停服务时同步清掉原生保存的 BLE MAC/token，防止重开会话仍能控车
+    ed.remove("token");
+    ed.remove("mac");
+    ed.remove("pairKey");
+    ed.remove("unlocked");
+    ed.remove("wasNear");
+    ed.remove("pendingOffLock");
+    ed.apply();
+    p408BgToken = "";
+    p408BgState = "";
+    ctx.stopService(new Intent(ctx, (new P408KeepAliveService()).javaClass));
+    return true;
+  } catch (e: Exception) {
+    console.log("stopP408KeepAlive failed", e);
+    return false;
+  }
+}
+
+export function isP408KeepAliveRunning(): boolean {
+  return p408KeepAliveRunning;
+}
+
+// djb2 32 位取 8 位十六进制，必须与 APP utils/cloud.js 的 ownerFp() 及固件 ownerFp() 完全一致
+function ownerFpOf(tok: string): string {
+  if (tok == "") return "";
+  let h: number = 5381;
+  for (let i = 0; i < tok.length; i++) {
+    h = (h * 33 + tok.charCodeAt(i)) % 4294967296;
+  }
+  let out = Math.floor(h).toString(16);
+  while (out.length < 8) out = "0" + out;
+  return out;
+}
+
+export function configureP408Bg(
+  mac: string,
+  token: string,
+  pairKey: string,
+  threshold: number,
+  connectTrigger: boolean,
+  autoRetry: boolean,
+  carLock: boolean,
+  carRunning: boolean,
+  unlocked: boolean,
+  wasNear: boolean,
+  pendingOffLock: boolean = false
+): boolean {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putString("mac", mac);
+    ed.putString("token", token);
+    ed.putString("pairKey", pairKey);
+    ed.putInt("threshold", Math.round(threshold) as Int);
+    ed.putBoolean("connectTrigger", connectTrigger);
+    ed.putBoolean("autoRetry", autoRetry);
+    ed.putBoolean("carLock", carLock);
+    ed.putBoolean("carRunning", carRunning);
+    ed.putBoolean("unlocked", unlocked);
+    ed.putBoolean("wasNear", wasNear);
+    ed.putBoolean("pendingOffLock", pendingOffLock);
+    ed.apply();
+    p408BgToken = token;
+    return true;
+  } catch (e: Exception) {
+    console.log("configureP408Bg failed", e);
+    return false;
+  }
+}
+
+export function startP408BgPassive(
+  mac: string,
+  token: string,
+  pairKey: string,
+  threshold: number,
+  connectTrigger: boolean,
+  autoRetry: boolean,
+  carLock: boolean,
+  carRunning: boolean,
+  unlocked: boolean,
+  wasNear: boolean,
+  pendingOffLock: boolean = false,
+  connectDelayMs: number = 0,
+  ownerToken: string = ""
+): boolean {
+  try {
+    configureP408Bg(mac, token, pairKey, threshold, connectTrigger, autoRetry, carLock, carRunning, unlocked, wasNear, pendingOffLock);
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putBoolean("active", true);
+    ed.putString("ownerToken", ownerToken);
+    ed.putInt("connectDelayMs", Math.max(0, Math.round(connectDelayMs)) as Int);
+    ed.apply();
+    const intent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+    intent.setAction(P408_ACTION_START_PASSIVE);
+    try {
+      // 前台服务已由 onShow 提前拉起，这里只投递“开始后台 BLE”动作，避免 Android 12+ 后台启动前台服务限制
+      ctx.startService(intent);
+    } catch (e: Exception) {
+      ctx.startForegroundService(intent);
+    }
+    return true;
+  } catch (e: Exception) {
+    console.log("startP408BgPassive failed", e);
+    return false;
+  }
+}
+
+export function stopP408BgPassive(cancelPending: boolean, keepService: boolean = false): boolean {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putBoolean("active", false);
+    ed.apply();
+    // 服务没启动时不要为了发停止动作反而把它拉起来
+    if (!p408KeepAliveRunning) return true;
+    const intent = new Intent(ctx, (new P408KeepAliveService()).javaClass);
+    intent.setAction(P408_ACTION_STOP_PASSIVE);
+    intent.putExtra("cancelPending", cancelPending);
+    intent.putExtra("keepService", keepService);
+    try {
+      ctx.startService(intent);
+    } catch (e: Exception) {
+      ctx.stopService(intent);
+    }
+    return true;
+  } catch (e: Exception) {
+    console.log("stopP408BgPassive failed", e);
+    return false;
+  }
+}
+
+export function getP408BgState(): string {
+  if (p408BgState != "") return p408BgState;
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const p = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE);
+    const connected = p.getBoolean("connected", false) ? 1 : 0;
+    const paired = p.getBoolean("paired", false) ? 1 : 0;
+    const locked = p.getBoolean("carLock", true) ? 1 : 0;
+    const unlocked = p.getBoolean("unlocked", false) ? 1 : 0;
+    const near = p.getBoolean("wasNear", false) ? 1 : 0;
+    const rssi = p.getInt("lastRssi", -127);
+    const tsRaw = p.getString("lastActionTs", "0");
+    const ts = tsRaw != null ? tsRaw : "0";
+    const running = p.getBoolean("carRunning", false) ? 1 : 0;
+    const pending = p.getBoolean("pendingOffLock", false) ? 1 : 0;
+    return connected.toString() + "," + paired.toString() + "," + locked.toString() + "," + unlocked.toString() + "," + near.toString() + "," + rssi.toString() + "," + ts + "," + running.toString() + "," + pending.toString();
+  } catch (e: Exception) {
+    return "";
+  }
+}
+
+export function isP408BgActive(): boolean {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    return ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).getBoolean("active", false);
+  } catch (e: Exception) {
+    return false;
+  }
+}
+
+export function getP408BgMac(): string {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const v = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).getString("mac", "");
+    return v != null ? v : "";
+  } catch (e: Exception) {
+    return "";
+  }
+}
+
+export function getP408BgToken(): string {
+  if (p408BgToken != "") return p408BgToken;
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const saved = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).getString("token", "");
+    p408BgToken = saved != null ? saved : "";
+    return p408BgToken;
+  } catch (e: Exception) {
+    return "";
+  }
+}
+
+// 前台 JS 配对/失效时同步写回原生 prefs，保证前后台始终用同一份 BLE token，
+// 避免前台拿旧 token 认证失败、后台又用另一份 token 反复重配。
+export function setP408BgToken(token: string): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putString("token", token);
+    ed.apply();
+    p408BgToken = token;
+  } catch (e: Exception) {}
+}
+
+// ==================== 安卓桌面卡片（AppWidget） ====================
+
+function p408WidgetResId(ctx: Context, name: string, kind: string): Int {
+  return ctx.getResources().getIdentifier(name, kind, ctx.getPackageName());
+}
+
+function p408WidgetOpenIntent(ctx: Context): PendingIntent | null {
+  try {
+    const launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+    if (launch == null) return null;
+    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+    return PendingIntent.getActivity(
+      ctx,
+      40810,
+      launch,
+      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+    );
+  } catch (e: Exception) {
+    console.log("p408WidgetOpenIntent failed", e);
+    return null;
+  }
+}
+
+function p408WidgetCmdIntent(ctx: Context, cmd: string, reqCode: Int): PendingIntent | null {
+  try {
+    const intent = new Intent(ctx, (new P408WidgetActionReceiver()).javaClass);
+    intent.setAction(P408_ACTION_WIDGET_CMD);
+    intent.putExtra(P408_WIDGET_ACTION_EXTRA, cmd);
+    return PendingIntent.getBroadcast(
+      ctx,
+      reqCode,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+    );
+  } catch (e: Exception) {
+    console.log("p408WidgetCmdIntent failed", e);
+    return null;
+  }
+}
+
+function buildP408WidgetViews(ctx: Context): RemoteViews | null {
+  const layoutId = p408WidgetResId(ctx, "p408_widget", "layout");
+  if (layoutId == 0) return null;
+  const views = new RemoteViews(ctx.getPackageName(), layoutId);
+  const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+
+  const idTitle = p408WidgetResId(ctx, "p408_widget_title", "id");
+  const idStatus = p408WidgetResId(ctx, "p408_widget_status", "id");
+  const idCar = p408WidgetResId(ctx, "p408_widget_car", "id");
+  const idMain = p408WidgetResId(ctx, "p408_widget_main", "id");
+  const idSub = p408WidgetResId(ctx, "p408_widget_sub", "id");
+  const idVoltageText = p408WidgetResId(ctx, "p408_widget_voltage_text", "id");
+  const idVoltageBar = p408WidgetResId(ctx, "p408_widget_voltage_bar", "id");
+  const idSignalText = p408WidgetResId(ctx, "p408_widget_signal_text", "id");
+  const idSignalBar = p408WidgetResId(ctx, "p408_widget_signal_bar", "id");
+  const idBtnLock = p408WidgetResId(ctx, "p408_widget_btn_lock", "id");
+  const idBtnUnlock = p408WidgetResId(ctx, "p408_widget_btn_unlock", "id");
+  const idBtnEngine = p408WidgetResId(ctx, "p408_widget_btn_engine", "id");
+  const idBtnTrunk = p408WidgetResId(ctx, "p408_widget_btn_trunk", "id");
+  const idBtnLockIcon = p408WidgetResId(ctx, "p408_widget_btn_lock_icon_bg", "id");
+  const idBtnUnlockIcon = p408WidgetResId(ctx, "p408_widget_btn_unlock_icon_bg", "id");
+  const idBtnEngineIcon = p408WidgetResId(ctx, "p408_widget_btn_engine_icon_bg", "id");
+  const idBtnTrunkIcon = p408WidgetResId(ctx, "p408_widget_btn_trunk_icon_bg", "id");
+  const idBtnEngineText = p408WidgetResId(ctx, "p408_widget_btn_engine_text", "id");
+
+  const titleRaw = prefs.getString("brand", "");
+  const title = (titleRaw != null && titleRaw != "") ? titleRaw : "标致 408";
+  const bound = prefs.getBoolean("bound", false);
+  const claim = prefs.getBoolean("claim", false);
+  const channel = prefs.getInt("channel", 0);
+  const bgBleReady = prefs.getBoolean("bgBleReady", false);
+  const busyCmdRaw = prefs.getString("busyCmd", "");
+  const busyUntilRaw = prefs.getString("busyUntil", "0");
+  const busyCmd = busyCmdRaw != null ? busyCmdRaw : "";
+  const busyUntil = busyUntilRaw != null ? busyUntilRaw : "0";
+  const clickedCmdRaw = prefs.getString("clickedCmd", "");
+  const clickedUntilRaw = prefs.getString("clickedUntil", "0");
+  const clickedCmd = clickedCmdRaw != null ? clickedCmdRaw : "";
+  const clickedUntil = clickedUntilRaw != null ? clickedUntilRaw : "0";
+  const nowStr = Date.now().toString();
+  const busy = busyCmd != "" && busyUntil.length == nowStr.length && nowStr < busyUntil;
+  const clickHold = clickedCmd != "" && clickedUntil.length == nowStr.length && nowStr < clickedUntil;
+  const carLock = prefs.getInt("carLock", -1);
+  const lockPending = prefs.getBoolean("lockPending", false);
+  const doorOpen = prefs.getInt("doorOpen", -1);
+  const running = prefs.getBoolean("carRunning", false);
+  const starting = prefs.getBoolean("engineStarting", false);
+
+  let statusText = "离线";
+  let statusColor = Color.rgb(138, 151, 168);
+  if (!bound) {
+    statusText = "未绑定";
+  } else if (claim) {
+    statusText = "校验中";
+  } else if (busy) {
+    statusText = "发送中…";
+    statusColor = Color.rgb(30, 136, 229);
+  } else if (channel == 1) {
+    statusText = "4G 在线";
+    statusColor = Color.rgb(18, 161, 80);
+  } else if (channel == 2 || bgBleReady) {
+    statusText = "蓝牙备用";
+    statusColor = Color.rgb(30, 136, 229);
+  }
+
+  let mainText = "--";
+  let subText = "状态未知";
+  let subColor = Color.rgb(100, 116, 139);
+  if (!bound) {
+    mainText = "未绑定";
+    subText = "打开 APP 扫码绑定";
+  } else {
+    if (lockPending && carLock != 1) {
+      mainText = running ? "待熄火锁车" : "锁车中…";
+    } else if (carLock == 1) {
+      mainText = "已锁车";
+    } else if (carLock == 0) {
+      mainText = "已解锁";
+    } else if (running) {
+      mainText = "车辆启动";
+    }
+    const carState = running ? "车辆已启动" : (starting ? "启动中…" : "车辆已熄火");
+    let doorState = "";
+    if (doorOpen == 1) {
+      doorState = " · 车门未关";
+      subColor = Color.rgb(220, 38, 38);
+    } else if (doorOpen == 0) {
+      doorState = " · 车门已关";
+    }
+    subText = carState + doorState;
+  }
+
+  const voltageRaw = prefs.getString("voltageText", "--");
+  const voltageText = (voltageRaw != null && voltageRaw != "") ? voltageRaw : "--";
+  let voltagePct = prefs.getInt("voltagePct", 0);
+  voltagePct = Math.max(0, Math.min(100, voltagePct)) as Int;
+  let signalBars = prefs.getInt("signalBars", 0);
+  signalBars = Math.max(0, Math.min(5, signalBars)) as Int;
+  if (!bound) signalBars = 0;
+
+  // 车辆预览图：优先使用 APP 里选择的实际车辆图片，没有则回退默认图
+  let carBmp: Bitmap | null = null;
+  try {
+    const carPathRaw = prefs.getString("carImage", "");
+    let carPath = carPathRaw != null ? carPathRaw : "";
+    if (carPath.indexOf("file://") === 0) carPath = carPath.substring(7);
+    if (carPath != "") {
+      const f = new File(carPath);
+      if (f.exists()) {
+        const cacheKey = carPath + ":" + f.lastModified().toString();
+        if (p408WidgetCarCacheKey != cacheKey) {
+          const decoded = BitmapFactory.decodeFile(carPath);
+          if (decoded != null) {
+            const bw = decoded.getWidth();
+            const bh = decoded.getHeight();
+            const maxDim: Int = 360;
+            let scaled: Bitmap = decoded;
+            if (bw > maxDim || bh > maxDim) {
+              let nw: Int = bw;
+              let nh: Int = bh;
+              if (bw >= bh) {
+                nw = maxDim;
+                nh = Math.max(1, Math.round(bh * maxDim / bw)) as Int;
+              } else {
+                nh = maxDim;
+                nw = Math.max(1, Math.round(bw * maxDim / bh)) as Int;
+              }
+              scaled = Bitmap.createScaledBitmap(decoded, nw, nh, true);
+              if (scaled != decoded) decoded.recycle();
+            }
+            p408WidgetCarBitmap = scaled;
+            p408WidgetCarCacheKey = cacheKey;
+          } else {
+            p408WidgetCarBitmap = null;
+            p408WidgetCarCacheKey = "";
+          }
+        }
+        carBmp = p408WidgetCarBitmap;
+      }
+    }
+  } catch (e: Exception) {}
+  if (carBmp != null) {
+    views.setImageViewBitmap(idCar, carBmp);
+  } else {
+    const defaultCarId = p408WidgetResId(ctx, "p408_widget_car", "drawable");
+    if (defaultCarId != 0) views.setImageViewResource(idCar, defaultCarId);
+  }
+
+  views.setTextViewText(idTitle, title);
+  views.setTextViewText(idStatus, statusText);
+  views.setTextColor(idStatus, statusColor);
+  views.setTextViewText(idMain, mainText);
+  views.setTextViewText(idSub, subText);
+  views.setTextColor(idSub, subColor);
+  views.setTextViewText(idVoltageText, bound ? voltageText : "--");
+  views.setProgressBar(idVoltageBar, 100, bound ? voltagePct : 0, false);
+  views.setTextViewText(idSignalText, bound ? (signalBars.toString() + "/5") : "--");
+  views.setProgressBar(idSignalBar, 5, signalBars, false);
+  views.setTextViewText(idBtnEngineText, running ? "熄火" : "启动");
+
+  // 每次刷新都显式把四个按键图标底重置成蓝色常态；发送中/3秒点击反馈只在 40dp 图标圆底上显示绿色。
+  // 必须显式重置：桌面宿主可能复用同一布局的 View，默认背景不会自动恢复，会导致绿底一直留在桌面上。
+  const normalBtnBgId = p408WidgetResId(ctx, "p408_widget_btn_bg", "drawable");
+  if (normalBtnBgId != 0) {
+    if (idBtnLockIcon != 0) views.setInt(idBtnLockIcon, "setBackgroundResource", normalBtnBgId);
+    if (idBtnUnlockIcon != 0) views.setInt(idBtnUnlockIcon, "setBackgroundResource", normalBtnBgId);
+    if (idBtnEngineIcon != 0) views.setInt(idBtnEngineIcon, "setBackgroundResource", normalBtnBgId);
+    if (idBtnTrunkIcon != 0) views.setInt(idBtnTrunkIcon, "setBackgroundResource", normalBtnBgId);
+  }
+  const highlightCmd = busy ? busyCmd : (clickHold ? clickedCmd : "");
+  if (highlightCmd != "") {
+    const activeBgId = p408WidgetResId(ctx, "p408_widget_btn_active", "drawable");
+    let activeIconId: Int = 0;
+    if (highlightCmd == "lock") {
+      activeIconId = idBtnLockIcon;
+    } else if (highlightCmd == "unlock") {
+      activeIconId = idBtnUnlockIcon;
+    } else if (highlightCmd == "engine_start" || highlightCmd == "engine_stop") {
+      activeIconId = idBtnEngineIcon;
+    } else if (highlightCmd == "trunk") {
+      activeIconId = idBtnTrunkIcon;
+    }
+    if (activeIconId != 0 && activeBgId != 0) {
+      views.setInt(activeIconId, "setBackgroundResource", activeBgId);
+    }
+  }
+
+  const openPi = p408WidgetOpenIntent(ctx);
+  if (openPi != null) {
+    views.setOnClickPendingIntent(idTitle, openPi);
+    views.setOnClickPendingIntent(idCar, openPi);
+  }
+  const lockPi = p408WidgetCmdIntent(ctx, "lock", 40811);
+  if (lockPi != null) views.setOnClickPendingIntent(idBtnLock, lockPi);
+  const unlockPi = p408WidgetCmdIntent(ctx, "unlock", 40812);
+  if (unlockPi != null) views.setOnClickPendingIntent(idBtnUnlock, unlockPi);
+  const engineCmd = running ? "engine_stop" : "engine_start";
+  const engineReq = running ? 40814 : 40813;
+  const enginePi = p408WidgetCmdIntent(ctx, engineCmd, engineReq);
+  if (enginePi != null) views.setOnClickPendingIntent(idBtnEngine, enginePi);
+  const trunkPi = p408WidgetCmdIntent(ctx, "trunk", 40815);
+  if (trunkPi != null) views.setOnClickPendingIntent(idBtnTrunk, trunkPi);
+
+  return views;
+}
+
+function updateP408WidgetAll(ctx: Context): void {
+  try {
+    const mgr = AppWidgetManager.getInstance(ctx);
+    const comp = new ComponentName(ctx.getPackageName(), "uts.sdk.modules.p408Keepalive.P408WidgetProvider");
+    const ids = mgr.getAppWidgetIds(comp);
+    if (ids == null) return;
+    const views = buildP408WidgetViews(ctx);
+    if (views == null) return;
+    for (let i = 0; i < ids.size; i++) {
+      const wid: Int = ids[i as Int] as Int;
+      mgr.updateAppWidget(wid, views);
+    }
+  } catch (e: Exception) {
+    console.log("updateP408WidgetAll failed", e);
+  }
+}
+
+export class P408WidgetActionReceiver extends BroadcastReceiver {
+  constructor() {
+    super();
+  }
+
+  override onReceive(context: Context, intent: Intent): void {
+    try {
+      const cmdRaw = intent != null ? intent.getStringExtra(P408_WIDGET_ACTION_EXTRA) : null;
+      const cmd = cmdRaw != null ? cmdRaw : "";
+      if (cmd == "") return;
+      const pending = this.goAsync();
+      p408HandleWidgetClick(context, cmd, () => {
+        try {
+          pending.finish();
+        } catch (e: Exception) {}
+      });
+    } catch (e: Exception) {
+      console.log("P408WidgetActionReceiver failed", e);
+    }
+  }
+}
+
+export class P408WidgetProvider extends AppWidgetProvider {
+  constructor() {
+    super();
+  }
+
+  override onReceive(context: Context, intent: Intent): void {
+    super.onReceive(context, intent);
+    const action = intent.getAction();
+    if (action == AppWidgetManager.ACTION_APPWIDGET_UPDATE ||
+        action == AppWidgetManager.ACTION_APPWIDGET_ENABLED ||
+        action == AppWidgetManager.ACTION_APPWIDGET_OPTIONS_CHANGED) {
+      updateP408WidgetAll(context);
+    }
+  }
+}
+
+export function updateP408WidgetState(
+  brand: string,
+  bound: boolean,
+  claimPending: boolean,
+  channel: number,
+  carLock: number,
+  doorOpen: number,
+  carRunning: boolean,
+  engineStarting: boolean,
+  voltageText: string,
+  voltagePct: number,
+  signalBars: number
+): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putString("brand", brand);
+    ed.putBoolean("bound", bound);
+    ed.putBoolean("claim", claimPending);
+    ed.putInt("channel", Math.round(channel) as Int);
+    ed.putInt("carLock", Math.round(carLock) as Int);
+    ed.putInt("doorOpen", Math.round(doorOpen) as Int);
+    ed.putBoolean("carRunning", carRunning);
+    ed.putBoolean("engineStarting", engineStarting);
+    ed.putString("voltageText", voltageText);
+    ed.putInt("voltagePct", Math.max(0, Math.min(100, Math.round(voltagePct))) as Int);
+    ed.putInt("signalBars", Math.max(0, Math.min(5, Math.round(signalBars))) as Int);
+    ed.apply();
+    updateP408WidgetAll(ctx);
+  } catch (e: Exception) {
+    console.log("updateP408WidgetState failed", e);
+  }
+}
+
+export function requestP408WidgetUpdate(): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    updateP408WidgetAll(ctx);
+  } catch (e: Exception) {
+    console.log("requestP408WidgetUpdate failed", e);
+  }
+}
+
+export function updateP408WidgetCarImage(path: string): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const prefs = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE);
+    const oldRaw = prefs.getString("carImage", "");
+    const oldPath = oldRaw != null ? oldRaw : "";
+    if (oldPath == path) return;
+    const ed = prefs.edit();
+    ed.putString("carImage", path);
+    ed.apply();
+    p408WidgetCarCacheKey = "";
+    p408WidgetCarBitmap = null;
+    updateP408WidgetAll(ctx);
+  } catch (e: Exception) {
+    console.log("updateP408WidgetCarImage failed", e);
+  }
+}
+
+export function clearP408BgPendingLock(): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_BG_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putBoolean("pendingOffLock", false);
+    ed.apply();
+  } catch (e: Exception) {}
+}
+
+// 桌面卡片原生直连 MQTT 配置（由 APP 在绑定/同步状态时写入）
+export function updateP408WidgetMqttConfig(
+  host: string,
+  port: number,
+  dev: string,
+  appUser: string,
+  appPass: string,
+  ownerToken: string,
+  isShare: boolean
+): void {
+  try {
+    const ctx = UTSAndroid.getAppContext()!;
+    const ed = ctx.getSharedPreferences(P408_WIDGET_PREFS, Context.MODE_PRIVATE).edit();
+    ed.putString("wHost", host);
+    ed.putInt("wPort", Math.round(port) as Int);
+    ed.putString("wDev", dev);
+    ed.putString("wUser", appUser);
+    ed.putString("wPass", appPass);
+    ed.putString("wOwner", ownerToken);
+    ed.putBoolean("wShare", isShare);
+    ed.apply();
+  } catch (e: Exception) {
+    console.log("updateP408WidgetMqttConfig failed", e);
+  }
+}

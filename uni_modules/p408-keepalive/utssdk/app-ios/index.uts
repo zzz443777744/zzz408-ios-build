@@ -1,0 +1,97 @@
+// iOS 没有 Android 前台服务；后台行为由 Info.plist 的 UIBackgroundModes: bluetooth-central 控制。
+export function startP408KeepAlive(): boolean {
+  return false;
+}
+
+export function stopP408KeepAlive(): boolean {
+  return true;
+}
+
+export function isP408KeepAliveRunning(): boolean {
+  return false;
+}
+
+export function configureP408Bg(
+  _mac: string,
+  _token: string,
+  _pairKey: string,
+  _threshold: number,
+  _connectTrigger: boolean,
+  _autoRetry: boolean,
+  _carLock: boolean,
+  _carRunning: boolean,
+  _unlocked: boolean,
+  _wasNear: boolean,
+  _pendingOffLock: boolean = false
+): boolean {
+  return false;
+}
+
+export function startP408BgPassive(
+  _mac: string,
+  _token: string,
+  _pairKey: string,
+  _threshold: number,
+  _connectTrigger: boolean,
+  _autoRetry: boolean,
+  _carLock: boolean,
+  _carRunning: boolean,
+  _unlocked: boolean,
+  _wasNear: boolean,
+  _pendingOffLock: boolean = false,
+  _connectDelayMs: number = 0
+): boolean {
+  return false;
+}
+
+export function stopP408BgPassive(_cancelPending: boolean = false, _keepService: boolean = false): boolean {
+  return true;
+}
+
+export function getP408BgState(): string {
+  return "";
+}
+
+export function isP408BgActive(): boolean {
+  return false;
+}
+
+export function getP408BgToken(): string {
+  return "";
+}
+
+// iOS 暂未接入 WidgetKit，桌面卡片仅 Android 可用
+export function updateP408WidgetState(
+  _brand: string,
+  _bound: boolean,
+  _claimPending: boolean,
+  _channel: number,
+  _carLock: number,
+  _doorOpen: number,
+  _carRunning: boolean,
+  _engineStarting: boolean,
+  _voltageText: string,
+  _voltagePct: number,
+  _signalBars: number
+): void {
+}
+
+export function requestP408WidgetUpdate(): void {
+}
+
+export function updateP408WidgetCarImage(_path: string): void {
+}
+
+export function updateP408WidgetMqttConfig(
+  _host: string,
+  _port: number,
+  _dev: string,
+  _appUser: string,
+  _appPass: string,
+  _ownerToken: string,
+  _isShare: boolean
+): void {
+}
+// 与 Android 对齐：清理待执行的离车锁车标记（iOS 无后台服务，空实现）
+export function clearP408BgPendingLock(): void {
+}

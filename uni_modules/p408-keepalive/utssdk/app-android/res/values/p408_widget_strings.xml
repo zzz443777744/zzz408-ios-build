@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="p408_widget_name">标致408远程控制</string>
+    <string name="p408_widget_desc">远程查看车辆状态并控制锁车、解锁、启动和后备箱</string>
+</resources>
