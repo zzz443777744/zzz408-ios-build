@@ -95,3 +95,32 @@ export function updateP408WidgetMqttConfig(
 // 与 Android 对齐：清理待执行的离车锁车标记（iOS 无后台服务，空实现）
 export function clearP408BgPendingLock(): void {
 }
+
+// ---- iOS bridge compatibility exports ----
+// These symbols are called by pages/index/index.vue on all native platforms.
+let p408IosBgToken = "";
+let p408IosBgMac = "";
+let p408IosBgLogs: string[] = [];
+
+export function setP408BgToken(token: string): boolean {
+  p408IosBgToken = token || "";
+  return true;
+}
+
+export function getP408BgMac(): string {
+  return p408IosBgMac;
+}
+
+export function appendP408BgLog(line: string): void {
+  if (!line) return;
+  p408IosBgLogs.push(String(line));
+  if (p408IosBgLogs.length > 200) p408IosBgLogs.shift();
+}
+
+export function getP408BgLog(): string {
+  return p408IosBgLogs.join("\n");
+}
+
+export function clearP408BgLog(): void {
+  p408IosBgLogs = [];
+}
