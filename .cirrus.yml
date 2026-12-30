@@ -1,0 +1,11 @@
+task:
+  name: macOS toolchain check
+  macos_instance:
+    image: ghcr.io/cirruslabs/macos-sonoma-xcode:latest
+  script:
+    - xcodebuild -version
+    - sw_vers
+    - test -f manifest.json
+    - test -f pages/index/index.vue
+    - test -f uni_modules/p408-keepalive/utssdk/app-ios/index.uts
+    - echo "macOS runner ready"
