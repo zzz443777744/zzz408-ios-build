@@ -1,0 +1,20 @@
+name: iOS build prep
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  macos-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify macOS toolchain and source
+        run: |
+          xcodebuild -version
+          sw_vers
+          test -f manifest.json
+          test -f pages/index/index.vue
+          test -f uni_modules/p408-keepalive/utssdk/app-ios/index.uts
+          echo "iOS source snapshot ready for native build"
