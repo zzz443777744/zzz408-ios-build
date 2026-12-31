@@ -85,10 +85,10 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         connected = true; state = "discovering"; peripheral.discoverServices(nil)
     }
 
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         let wasNear = passiveWasNear && !carLock
         let hold = now() < leaveHoldUntil
-        connected = false; paired = false; peripheral = nil; writeChar = nil; notifyChar = nil
+        connected = false; paired = false; self.peripheral = nil; writeChar = nil; notifyChar = nil
         filteredRssi = nil; nearCount = 0; weakCount = 0; rxBuf = ""; writeBusy = false; cmdQueue.removeAll()
         state = "disconnected"
         if wasNear {
