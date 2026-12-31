@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 
 enum P408BgLog {
-    private static let key = "p408.bg.log"
+    private static let legacyKey = "p408.bg.log"
     private static let queue = DispatchQueue(label: "com.p408.bglog")
     private static let maxBytes = 240_000
     private static let fmt: DateFormatter = {
@@ -11,14 +11,18 @@ enum P408BgLog {
         f.dateFormat = "MM-dd HH:mm:ss.SSS"
         return f
     }()
+    private static var fileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("p408_bg.log")
+    }
 
     static func add(_ message: String) {
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }
-        let line = "[\(fmt.string(from: Date()))] \(msg)\n"
         queue.sync {
-            let d = UserDefaults.standard
-            var cur = d.string(forKey: key) ?? ""
+            let line = "[\(fmt.string(from: Date()))] \(msg)\n"
+            let url = fileURL
+            var cur = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             cur += line
             if cur.utf8.count > maxBytes {
                 let data = Data(cur.utf8)
@@ -33,17 +37,22 @@ enum P408BgLog {
                     cur = String(decoding: tail, as: UTF8.self)
                 }
             }
-            d.set(cur, forKey: key)
+            try? cur.data(using: .utf8)?.write(to: url, options: .atomic)
         }
     }
 
     static func get() -> String {
-        queue.sync { UserDefaults.standard.string(forKey: key) ?? "" }
+        queue.sync {
+            let fromFile = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+            if !fromFile.isEmpty { return fromFile }
+            return UserDefaults.standard.string(forKey: legacyKey) ?? ""
+        }
     }
 
     static func clear() {
         queue.sync {
-            UserDefaults.standard.removeObject(forKey: key)
+            try? FileManager.default.removeItem(at: fileURL)
+            UserDefaults.standard.removeObject(forKey: legacyKey)
             UserDefaults.standard.synchronize()
         }
     }
