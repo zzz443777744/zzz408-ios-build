@@ -62,6 +62,8 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     private func now() -> TimeInterval { Date().timeIntervalSince1970 }
     private func isNearNow() -> Bool { let f = filteredRssi ?? lastRssi; return f >= threshold || lastRssi >= threshold }
 
+    func sendPublic(_ cmd: String) -> Bool { sendCmd(cmd) }
+    func unlockPublic() -> Bool { triggerUnlock(); return connected && paired }
     func getState() -> String {
         let near = isNearNow() ? 1 : 0
         return "\(connected ? 1 : 0),\(paired ? 1 : 0),\(carLock ? 1 : 0),\(passiveUnlocked ? 1 : 0),\(near),\(lastRssi),\(Int(lastActionTs)),\(carRunning ? 1 : 0),\(pendingOffLock ? 1 : 0)"
