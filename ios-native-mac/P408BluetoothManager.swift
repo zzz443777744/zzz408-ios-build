@@ -22,6 +22,8 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     private var authTimer: DispatchWorkItem?, rssiTimer: DispatchWorkItem?, leaveTimer: DispatchWorkItem?, connectTimer: DispatchWorkItem?, pendingTimer: DispatchWorkItem?
     private var connectWork: DispatchWorkItem?, reconnectWork: DispatchWorkItem?
     private var startDelayMs = 0
+    private var rssiFastUntil: TimeInterval = 0
+    private func log(_ msg: String) { P408BgLog.add("[BLE] " + msg) }
     private var knownServiceUUIDs: [CBUUID] = []
     private let knownServiceKey = "p408.ble.knownServiceUUIDs"
     private(set) var state = "idle"
@@ -48,6 +50,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     func start() {
         active = true; autoReconnect = true
         P408WidgetStore.setBgState(ready: false)
+        log("start enter active=false bt=\(central.state.rawValue) delay=\(startDelayMs)")
         guard central.state == .poweredOn else { state = "waiting_bt"; return }
         connectWork?.cancel(); connectWork = nil
         let delay = Double(max(0, startDelayMs)) / 1000.0
@@ -98,9 +101,11 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     }
 
     func clearPendingPublic() {
+        let hadPending = pendingOffLock
         pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel(); pendingTimer = nil
         P408WidgetStore.setBgState(ready: connected && paired, updateLock: true, carLock: carLock, carRunning: carRunning, lockPending: false)
-        if connected && paired { _ = sendCmd("cancel_lock_after_stop") }
+        log("clearPending hadPending=\(hadPending ? 1 : 0) conn=\(connected ? 1 : 0)")
+        if hadPending && connected && paired { _ = sendCmd("cancel_lock_after_stop") }
     }
 
     // MARK: - Connection lifecycle (background-reliable)
@@ -126,11 +131,13 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         guard active, autoReconnect, central.state == .poweredOn, !connected else { return }
         // 1) 已持有外设对象（断开重连/状态恢复）：直接发起连接请求，系统会在设备回到范围时自动连上（后台同样有效）
         if let p = peripheral {
+            log("beginConnect existing peripheral")
             connect(to: p)
             return
         }
         // 2) iOS 的 uni deviceId 是 CBPeripheral UUID，可直接向系统取回外设对象，无需后台扫描
         if let known = retrieveKnownPeripheral() {
+            log("beginConnect retrieved known peripheral")
             peripheral = known
             connect(to: known)
             return
@@ -163,6 +170,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         }
         if p.state == .connecting { state = "connecting"; return }
         state = "connecting"
+        log("connect name=\(p.name ?? "-") state=\(p.state.rawValue)")
         central.connect(p, options: nil)
     }
 
@@ -186,7 +194,13 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
             guard let s = self, s.connected, !s.paired else { return }
             s.reconnect("auth_timeout")
         }
-        p.discoverServices(nil)
+        log("didConnect name=\(p.name ?? "-")")
+        if knownServiceUUIDs.isEmpty {
+            p.discoverServices(nil)
+        } else {
+            log("discoverServices known count=\(knownServiceUUIDs.count)")
+            p.discoverServices(knownServiceUUIDs)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -237,6 +251,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     }
 
     private func scheduleLeaveLock(delay: Double) {
+        log("scheduleLeaveLock delay=\(delay)")
         leaveTimer?.cancel()
         leaveTimer = later(delay) { [weak self] in
             guard let s = self, s.active, !s.connected, !s.carLock, !s.pendingOffLock else { return }
@@ -265,7 +280,18 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard error == nil, let ss = peripheral.services, !ss.isEmpty else { reconnect("svc"); return }
+        let ss = peripheral.services ?? []
+        log("didDiscoverServices err=\(error?.localizedDescription ?? "-") count=\(ss.count)")
+        if error != nil || ss.isEmpty {
+            if !knownServiceUUIDs.isEmpty {
+                knownServiceUUIDs = []
+                UserDefaults.standard.removeObject(forKey: knownServiceKey)
+                log("discoverServices fallback full")
+                peripheral.discoverServices(nil)
+                return
+            }
+            reconnect("svc"); return
+        }
         let ids = ss.map { $0.uuid.uuidString }
         knownServiceUUIDs = ss.map { $0.uuid }
         UserDefaults.standard.set(ids, forKey: knownServiceKey)
@@ -278,7 +304,10 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
             if c.properties.contains(.notify) || c.properties.contains(.indicate) { notifyChar = c }
         }
         if let n = notifyChar { peripheral.setNotifyValue(true, for: n) }
-        if writeChar != nil && notifyChar != nil && !paired { state = "ready"; sendAuth() }
+        if writeChar != nil && notifyChar != nil && !paired {
+            log("didDiscoverCharacteristics write=true notify=true paired=false")
+            state = "ready"; sendAuth()
+        }
     }
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard let d = characteristic.value, let text = String(data: d, encoding: .utf8) else { return }
@@ -290,6 +319,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
 
     private func sendAuth() {
         guard connected, !paired else { return }
+        log("sendAuth retries=\(authRetries)")
         let key = token.isEmpty ? pairKey : token
         guard !key.isEmpty else { state = "no_key"; return }
         _ = sendCmd("auth \(key)")
@@ -300,11 +330,14 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         }
     }
     private func onAuthed() {
+        log("onAuthed trigger=\(connectTrigger ? 1 : 0) carLock=\(carLock ? 1 : 0) unlocked=\(passiveUnlocked ? 1 : 0) pending=\(pendingOffLock ? 1 : 0) wasNear=\(passiveWasNear ? 1 : 0)")
         paired = true; authRetries = 0; authTimer?.cancel(); connectTimer?.cancel(); reconnectWork?.cancel()
         P408WidgetStore.setBgState(ready: true, updateLock: true, carLock: carLock, carRunning: carRunning, lockPending: pendingOffLock)
+        let wasNearBeforeAuth = passiveWasNear
         if carLock { passiveWasNear = false }
         filteredRssi = nil; nearCount = 0; nearConfirmCount = 0; weakCount = 0
         state = "authed"; startHeartbeat(); startRssi()
+        if carLock && !passiveUnlocked && wasNearBeforeAuth { triggerUnlock() }
         if pendingOffLock && !carLock {
             pendingTimer?.cancel()
             pendingTimer = later(1.5) { [weak self] in guard let s = self, s.pendingOffLock, !s.carLock, s.active else { return }; s.sendPendingOffLock() }
@@ -323,6 +356,8 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         let cmd = cmdQueue.removeFirst()
         let data = Data((cmd + "\n").utf8)
         let type: CBCharacteristicWriteType = ch.properties.contains(.write) ? .withResponse : .withoutResponse
+        let cmdForLog = cmd.hasPrefix("auth ") ? "auth ****" : cmd
+        log("sendCmd \(cmdForLog) conn=\(connected ? 1 : 0) writeChar=\(writeChar != nil ? 1 : 0)")
         if type == .withResponse { writeBusy = true }
         p.writeValue(data, for: ch, type: type)
         if type == .withoutResponse { writeBusy = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.drainQueue() } }
@@ -335,6 +370,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
             let line = String(rxBuf[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
             rxBuf = String(rxBuf[rxBuf.index(after: idx)...])
             if line.isEmpty { continue }
+            log("bleLine \(String(line.prefix(60)))")
             if line.hasPrefix("STATUS ") { applyStatus(line) }
             else if line.hasPrefix("OK:PAIRED ") { let t = String(line.dropFirst(10)).trimmingCharacters(in: .whitespaces); if !t.isEmpty { token = t }; onAuthed() }
             else if line.contains("OK:AUTH") { onAuthed() }
@@ -354,10 +390,12 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         let wasRun = carRunning
         var newLock = carLock, newRun = carRunning
         if let v = parseFlag(line, "lock") { newLock = v; if newLock && now() < unlockCooldownUntil { newLock = carLock } }
+        log("applyStatus lock=\(newLock ? 1 : 0) wasLock=\(carLock ? 1 : 0) cd=\(now() < unlockCooldownUntil ? 1 : 0)")
         if let v = parseFlag(line, "run") { newRun = v }
         if let pend = parseFlag(line, "pend"), pend, pendingOffLock { pendingAcked = true; pendingTimer?.cancel(); pendingTimer = nil }
         if let pend = parseFlag(line, "pend"), !pend, !newLock, pendingOffLock, pendingAcked { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel() }
         if newLock != carLock {
+            log("lockChange \(carLock ? 1 : 0)->\(newLock ? 1 : 0) near=\(isNearNow() ? 1 : 0)")
             carLock = newLock
             if newLock { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel(); passiveUnlocked = false; passiveWasNear = false }
             else { passiveUnlocked = true; passiveWasNear = isNearNow(); leaveHoldUntil = now() + 25.0 }
@@ -378,12 +416,14 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     }
     private func startRssi() {
         rssiTimer?.cancel()
-        rssiTimer = later(1.0) { [weak self] in self?.pollRssi() }
+        rssiFastUntil = now() + 4.0
+        rssiTimer = later(0.1) { [weak self] in self?.pollRssi() }
     }
     private func pollRssi() {
         guard let p = peripheral, connected, paired, active else { return }
         p.readRSSI()
-        rssiTimer = later(1.0) { [weak self] in self?.pollRssi() }
+        let interval = now() < rssiFastUntil ? 0.35 : 1.0
+        rssiTimer = later(interval) { [weak self] in self?.pollRssi() }
     }
     func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
         guard error == nil, connected, paired else { return }
@@ -401,6 +441,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         }
         filteredRssi = f
         let nearNow = f >= threshold || raw >= threshold
+        log("rssi raw=\(raw) f=\(f) near=\(nearNow ? 1 : 0) cnt=\(nearConfirmCount) th=\(threshold)")
         if nearNow {
             passiveWasNear = true; nearConfirmCount += 1
             if nearConfirmCount >= 3 && pendingOffLock {
@@ -428,6 +469,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
 
     private func triggerUnlock() {
         guard connected, paired, !passiveUnlocked else { return }
+        log("triggerUnlock carLock=\(carLock ? 1 : 0) pending=\(pendingOffLock ? 1 : 0) cd=\(now() < unlockCooldownUntil ? 1 : 0)")
         if !carLock {
             if pendingOffLock && nearConfirmCount < 3 { return }
             if pendingOffLock { cancelPendingOffLock() }
@@ -438,7 +480,8 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         let ok = sendCmd("unlock"); nearCount = 0
         if ok {
             passiveUnlocked = true; passiveWasNear = isNearNow(); carLock = false; weakCount = 0
-            leaveHoldUntil = now() + 25.0; unlockCooldownUntil = now() + 1.5; lastActionTs = now()
+            leaveHoldUntil = now() + 25.0; unlockCooldownUntil = now() + 3.5; lastActionTs = now()
+            log("triggerUnlock sent unlock")
             P408WidgetStore.setBgState(ready: connected && paired, updateLock: true, carLock: false, carRunning: carRunning, lockPending: false)
         }
     }

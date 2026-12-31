@@ -1,9 +1,72 @@
 import Foundation
 import UIKit
 
+enum P408BgLog {
+    private static let legacyKey = "p408.bg.log"
+    private static let queue = DispatchQueue(label: "com.p408.bglog")
+    private static let maxBytes = 240_000
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+    private static var fileURL: URL {
+        return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/p408_bg.log")
+    }
+
+    static func add(_ message: String) {
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !msg.isEmpty else { return }
+        queue.sync {
+            let line = "[\(fmt.string(from: Date()))] \(msg)\n"
+            let url = fileURL
+            var cur = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            cur += line
+            if cur.utf8.count > maxBytes {
+                let data = Data(cur.utf8)
+                let tail = data.suffix(maxBytes)
+                if let text = String(data: tail, encoding: .utf8) {
+                    if let nl = text.firstIndex(of: "\n") {
+                        cur = String(text[text.index(after: nl)...])
+                    } else {
+                        cur = text
+                    }
+                } else {
+                    cur = String(decoding: tail, as: UTF8.self)
+                }
+            }
+            do {
+                try cur.data(using: .utf8)?.write(to: url, options: .atomic)
+                NSLog("[P408BG] wrote %d bytes to %@", msg.count, url.path)
+            } catch {
+                NSLog("[P408BG] write error %@ for %@", "\(error)", url.path)
+            }
+        }
+    }
+
+    static func get() -> String {
+        queue.sync {
+            let fromFile = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
+            if !fromFile.isEmpty { return fromFile }
+            return UserDefaults.standard.string(forKey: legacyKey) ?? ""
+        }
+    }
+
+    static func clear() {
+        queue.sync {
+            try? FileManager.default.removeItem(at: fileURL)
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
+}
+
 @objc(P408Bridge)
 public final class P408Bridge: NSObject {
     @objc public static func startWithConfig(_ json: String) -> String {
+        let marker = NSHomeDirectory() + "/Documents/p408_start.txt"
+        try? "called \(Date())\n".data(using: .utf8)?.write(to: URL(fileURLWithPath: marker), options: .atomic)
         let d = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         let m = P408BluetoothManager.shared
         m.configure(mac: d["mac"] as? String ?? "", token: d["token"] as? String ?? "", pairKey: d["pairKey"] as? String ?? "", threshold: d["threshold"] as? Int ?? -75, connectTrigger: d["connectTrigger"] as? Bool ?? false, autoRetry: d["autoRetry"] as? Bool ?? true, carLock: d["carLock"] as? Bool ?? true, carRunning: d["carRunning"] as? Bool ?? false, unlocked: d["unlocked"] as? Bool ?? false, wasNear: d["wasNear"] as? Bool ?? false, pendingOffLock: d["pendingOffLock"] as? Bool ?? false, connectDelayMs: d["connectDelayMs"] as? Int ?? 0)
@@ -23,6 +86,17 @@ public final class P408Bridge: NSObject {
     @objc public static func lock() -> Bool { P408BluetoothManager.shared.sendPublic("lock") }
     @objc public static func lockAfterStop() -> Bool { P408BluetoothManager.shared.sendPublic("lock_after_stop") }
     @objc public static func cancelLockAfterStop() -> Bool { P408BluetoothManager.shared.sendPublic("cancel_lock_after_stop") }
+
+    // MARK: - Background passive log (JS <-> native)
+    @objc public static func appendBgLog(_ message: String) {
+        P408BgLog.add(message)
+    }
+    @objc public static func getBgLog() -> String {
+        P408BgLog.get()
+    }
+    @objc public static func clearBgLog() {
+        P408BgLog.clear()
+    }
 
     // MARK: - Widget bridge (JS -> native shared App Group state)
     @objc public static func updateWidgetState(_ json: String) {
