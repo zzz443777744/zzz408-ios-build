@@ -28,7 +28,7 @@ struct P408WidgetMqttConfig {
 enum P408WidgetMqtt {
     static func publish(cmd: String) async throws {
         guard let cfg = P408WidgetMqttConfig.load() else { throw P408WidgetMqttError.config }
-        let conn = P408MqttConnection(cfg: cfg)
+        let conn = try P408MqttConnection(cfg: cfg)
         defer { conn.close() }
         try await conn.connect()
         try await conn.publishCommand(cmd)
@@ -37,7 +37,7 @@ enum P408WidgetMqtt {
     @discardableResult
     static func fetchStatus() async throws -> Bool {
         guard let cfg = P408WidgetMqttConfig.load() else { throw P408WidgetMqttError.config }
-        let conn = P408MqttConnection(cfg: cfg)
+        let conn = try P408MqttConnection(cfg: cfg)
         defer { conn.close() }
         try await conn.connect()
         return try await conn.subscribeAndReadStatus()
@@ -91,18 +91,22 @@ final class P408MqttConnection {
     private var rx = Data()
     private var packetId: UInt16 = 1
 
-    init(cfg: P408WidgetMqttConfig) {
-        self.cfg = cfg
+    init(cfg: P408WidgetMqttConfig) throws {
+        guard let url = URL(string: "wss://\(cfg.host):\(cfg.port)/mqtt") else {
+            throw P408WidgetMqttError.config
+        }
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 10
         c.timeoutIntervalForResource = 22
         c.waitsForConnectivity = false
-        self.session = URLSession(configuration: c)
-        let url = URL(string: "wss://\(cfg.host):\(cfg.port)/mqtt")!
+        let session = URLSession(configuration: c)
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
         req.setValue("mqtt", forHTTPHeaderField: "Sec-WebSocket-Protocol")
-        self.task = session.webSocketTask(with: req)
+        let task = session.webSocketTask(with: req)
+        self.cfg = cfg
+        self.session = session
+        self.task = task
     }
 
     func close() {

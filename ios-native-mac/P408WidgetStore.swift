@@ -1,14 +1,13 @@
 import Foundation
 import WidgetKit
+import Security
 
 // Sideloading tools (e.g. Impactor) register a Team-ID-suffixed App Group for free accounts,
 // so resolve the actually granted group from the embedded provisioning profile at runtime.
-let P408WidgetGroupID: String = {
-    let base = "group.com.p408.remote"
+private let P408WidgetGroupBase = "group.com.p408.remote"
+
+let P408EmbeddedTeamID: String = {
     let fm = FileManager.default
-    if fm.containerURL(forSecurityApplicationGroupIdentifier: base) != nil { return base }
-    if let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
-       let g = groups.first(where: { $0.hasPrefix(base) }) { return g }
     if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
        let data = try? Data(contentsOf: url) {
         let text = String(decoding: data, as: UTF8.self)
@@ -16,18 +15,132 @@ let P408WidgetGroupID: String = {
             let tail = text[k.upperBound...]
             if let s = tail.range(of: "<string>"), let e = tail[s.upperBound...].range(of: "</string>") {
                 let team = String(tail[s.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if team.count == 10 {
-                    let candidate = base + "." + team
-                    if fm.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil { return candidate }
-                }
+                if team.count == 10 { return team }
             }
         }
+    }
+    return ""
+}()
+
+let P408WidgetGroupID: String = {
+    let base = P408WidgetGroupBase
+    let fm = FileManager.default
+    if fm.containerURL(forSecurityApplicationGroupIdentifier: base) != nil { return base }
+    if let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
+       let g = groups.first(where: { $0.hasPrefix(base) }) { return g }
+    let team = P408EmbeddedTeamID
+    if team.count == 10 {
+        let candidate = base + "." + team
+        if fm.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil { return candidate }
     }
     return base
 }()
 
+// Free-signed bundles may not carry an App Group entitlement, but both the app and the
+// widget extension are signed with the same team wildcard keychain-access-groups
+// (e.g. TEAMID.*).  Store the small shared widget state in a shared keychain access
+// group so app -> widget sync still works without App Groups.
+let P408SharedKeychainGroup: String? = {
+    let team = P408EmbeddedTeamID
+    if team.count == 10 { return team + ".com.p408.remote" }
+    return nil
+}()
+
+enum P408SharedKeychain {
+    static let service = "com.p408.widget.shared"
+    static let account = "state-v1"
+
+    private static func baseQuery() -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        if let g = P408SharedKeychainGroup { q[kSecAttrAccessGroup as String] = g }
+        return q
+    }
+
+    static func read() -> Data? {
+        var q = baseQuery()
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let st = SecItemCopyMatching(q as CFDictionary, &item)
+        guard st == errSecSuccess, let d = item as? Data else { return nil }
+        return d
+    }
+
+    static func write(_ data: Data) -> Bool {
+        let q = baseQuery()
+        let attrs: [String: Any] = [kSecValueData as String: data]
+        let st = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
+        if st == errSecSuccess { return true }
+        if st == errSecItemNotFound {
+            var add = q
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+}
+
+final class P408SharedDefaults {
+    private let local: UserDefaults?
+    private var dict: [String: Any] = [:]
+    private var keychainOK = false
+    private var dirty = false
+
+    init() {
+        let local = UserDefaults(suiteName: P408WidgetGroupID)
+        self.local = local
+        if let data = P408SharedKeychain.read(),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            dict = obj
+            keychainOK = true
+        } else if let saved = local?.dictionary(forKey: "p408.shared.dict") {
+            dict = saved
+        }
+    }
+
+    private func val(_ key: String) -> Any? {
+        if let v = dict[key] { return v }
+        if keychainOK { return nil }
+        return local?.object(forKey: key)
+    }
+
+    func object(forKey key: String) -> Any? { return val(key) }
+    func string(forKey key: String) -> String? { return val(key) as? String }
+    func bool(forKey key: String) -> Bool {
+        if let n = val(key) as? NSNumber { return n.boolValue }
+        if let b = val(key) as? Bool { return b }
+        return false
+    }
+    func integer(forKey key: String) -> Int {
+        if let n = val(key) as? NSNumber { return n.intValue }
+        if let s = val(key) as? String { return Int(s) ?? 0 }
+        return 0
+    }
+    func set(_ value: Any?, forKey key: String) {
+        if let v = value { dict[key] = v } else { dict.removeValue(forKey: key) }
+        dirty = true
+    }
+    func synchronize() {
+        guard dirty else { return }
+        dirty = false
+        if let data = try? JSONSerialization.data(withJSONObject: dict), P408SharedKeychain.write(data) {
+            keychainOK = true
+            return
+        }
+        // Keychain access group not honored: keep old app-local behavior as a fallback.
+        keychainOK = false
+        local?.set(dict, forKey: "p408.shared.dict")
+        for (k, v) in dict { local?.set(v, forKey: k) }
+    }
+}
+
 enum P408WidgetStore {
-    static var defaults: UserDefaults? { UserDefaults(suiteName: P408WidgetGroupID) }
+    static var defaults: P408SharedDefaults? { P408SharedDefaults() }
 
     static func groupContainerURL() -> URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: P408WidgetGroupID)
@@ -50,6 +163,7 @@ enum P408WidgetStore {
         d.set(voltageText, forKey: "voltageText")
         d.set(max(0, min(100, voltagePct)), forKey: "voltagePct")
         d.set(max(0, min(5, signalBars)), forKey: "signalBars")
+        d.synchronize()
         reloadWidgets()
     }
 
@@ -69,11 +183,13 @@ enum P408WidgetStore {
         guard let d = defaults else { return }
         if path.isEmpty {
             d.set("", forKey: "carImage")
+            d.synchronize()
             reloadWidgets()
             return
         }
         guard let container = groupContainerURL() else {
             d.set("", forKey: "carImage")
+            d.synchronize()
             reloadWidgets()
             return
         }
@@ -85,6 +201,7 @@ enum P408WidgetStore {
         } catch {
             // keep previous image if decoding/copying fails
         }
+        d.synchronize()
         reloadWidgets()
     }
 
@@ -113,7 +230,7 @@ enum P408WidgetStore {
         if let p = lockPending {
             if d.bool(forKey: "lockPending") != p { d.set(p, forKey: "lockPending"); changed = true }
         }
-        if changed { reloadWidgets() }
+        if changed { d.synchronize(); reloadWidgets() }
     }
 
     static func markBusy(cmd: String) {
@@ -129,6 +246,7 @@ enum P408WidgetStore {
             d.set(false, forKey: "engineStarting")
         }
         d.set(false, forKey: "lockPending")
+        d.synchronize()
         reloadWidgets()
     }
 
@@ -137,6 +255,7 @@ enum P408WidgetStore {
         if d.string(forKey: "busyCmd") == cmd {
             d.set("", forKey: "busyCmd")
             d.set("0", forKey: "busyUntil")
+            d.synchronize()
             reloadWidgets()
         }
     }
@@ -146,6 +265,7 @@ enum P408WidgetStore {
         if d.string(forKey: "clickedCmd") == cmd {
             d.set("", forKey: "clickedCmd")
             d.set("0", forKey: "clickedUntil")
+            d.synchronize()
             reloadWidgets()
         }
     }
@@ -171,7 +291,7 @@ enum P408WidgetStore {
                 if d.integer(forKey: "doorOpen") != n { d.set(n, forKey: "doorOpen"); changed = true }
             }
         }
-        if changed { reloadWidgets() }
+        if changed { d.synchronize(); reloadWidgets() }
     }
 
     static func targetReached(cmd: String) -> Bool {

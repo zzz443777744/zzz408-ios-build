@@ -13,7 +13,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     private var autoReconnect = true, connectTrigger = false, autoRetry = true
     private var carLock = true, carRunning = false
     private var passiveUnlocked = false, passiveWasNear = false, pendingOffLock = false
-    private var pendingAcked = false, pendingAttempt = 0
+    private var pendingAcked = false, pendingAttempt = 0, pendingCloudAttempts = 0
     private var filteredRssi: Int? = nil, lastRssi = -127
     private var nearCount = 0, weakCount = 0, nearConfirmCount = 0, authRetries = 0
     private var rxBuf = "", cmdQueue: [String] = []
@@ -44,6 +44,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         self.threshold = threshold; self.connectTrigger = connectTrigger; self.autoRetry = autoRetry
         self.carLock = carLock; self.carRunning = carRunning; self.passiveUnlocked = unlocked
         self.passiveWasNear = wasNear; self.pendingOffLock = pendingOffLock
+        self.pendingCloudAttempts = 0
         self.startDelayMs = max(0, connectDelayMs)
     }
 
@@ -69,7 +70,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         cancelTimers(); central.stopScan()
         if let p = peripheral { central.cancelPeripheralConnection(p) }
         peripheral = nil; writeChar = nil; notifyChar = nil; connected = false; paired = false; state = "stopped"
-        if cancelPending { pendingOffLock = false; pendingAcked = false }
+        if cancelPending { pendingOffLock = false; pendingAcked = false; pendingCloudAttempts = 0 }
         cmdQueue.removeAll(); rxBuf = ""; writeBusy = false
         P408WidgetStore.setBgState(ready: false, lockPending: false)
     }
@@ -102,7 +103,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
 
     func clearPendingPublic() {
         let hadPending = pendingOffLock
-        pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel(); pendingTimer = nil
+        pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingCloudAttempts = 0; pendingTimer?.cancel(); pendingTimer = nil
         P408WidgetStore.setBgState(ready: connected && paired, updateLock: true, carLock: carLock, carRunning: carRunning, lockPending: false)
         log("clearPending hadPending=\(hadPending ? 1 : 0) conn=\(connected ? 1 : 0)")
         if hadPending && connected && paired { _ = sendCmd("cancel_lock_after_stop") }
@@ -254,27 +255,62 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         log("scheduleLeaveLock delay=\(delay)")
         leaveTimer?.cancel()
         leaveTimer = later(delay) { [weak self] in
-            guard let s = self, s.active, !s.connected, !s.carLock, !s.pendingOffLock else { return }
+            guard let s = self, s.active, !s.carLock, !s.pendingOffLock else { return }
+            if s.connected && s.paired && s.isNearNow() {
+                s.log("leaveLock skipped user still near")
+                return
+            }
+            s.log("leaveLock fire connected=\(s.connected ? 1 : 0) paired=\(s.paired ? 1 : 0)")
             s.armPendingOffLock()
         }
     }
 
     private func armPendingOffLock() {
-        pendingOffLock = true; pendingAttempt = 0; pendingAcked = false
+        pendingOffLock = true; pendingAttempt = 0; pendingAcked = false; pendingCloudAttempts = 0
         P408WidgetStore.setBgState(ready: connected && paired, updateLock: true, carLock: carLock, carRunning: carRunning, lockPending: true)
         sendPendingOffLock()
-        // cloud fallback retry window: keep issuing lock_after_stop until acked/locked
+        // keep issuing lock_after_stop over BLE after reconnect or via cloud when disconnected
         pendingTimer?.cancel()
         pendingTimer = later(8.0) { [weak self] in self?.retryPendingOffLock() }
     }
-    private func sendPendingOffLock() { _ = sendCmd("lock_after_stop"); pendingAttempt += 1; lastActionTs = now() }
+    @discardableResult
+    private func sendPendingOffLock() -> Bool {
+        pendingAttempt += 1; lastActionTs = now()
+        let ok = sendCmd("lock_after_stop")
+        if !ok { publishCloudPendingLock("ble_unavailable") }
+        return ok
+    }
     private func retryPendingOffLock() {
         guard active, pendingOffLock, !carLock, !pendingAcked else { return }
-        if connected && paired { sendPendingOffLock() }
-        if pendingAttempt < 12 { pendingTimer = later(8.0) { [weak self] in self?.retryPendingOffLock() } }
+        if connected && paired {
+            _ = sendPendingOffLock()
+        } else {
+            pendingAttempt += 1; lastActionTs = now()
+            publishCloudPendingLock("retry_disconnected")
+        }
+        if pendingAttempt < 12 {
+            pendingTimer = later(8.0) { [weak self] in self?.retryPendingOffLock() }
+        } else {
+            log("pendingRetry exhausted attempts=\(pendingAttempt)")
+        }
+    }
+    private func publishCloudPendingLock(_ reason: String) {
+        guard pendingCloudAttempts < 2 else { return }
+        guard P408WidgetMqttConfig.load() != nil else { log("cloudPending skip reason=\(reason) noConfig"); return }
+        pendingCloudAttempts += 1
+        let attempt = pendingCloudAttempts
+        log("cloudPending publish lock_after_stop attempt=\(attempt) reason=\(reason)")
+        Task.detached { [weak self] in
+            do {
+                try await P408WidgetMqtt.publish(cmd: "lock_after_stop")
+                DispatchQueue.main.async { self?.log("cloudPending published attempt=\(attempt)") }
+            } catch {
+                DispatchQueue.main.async { self?.log("cloudPending failed attempt=\(attempt) err=\(error)") }
+            }
+        }
     }
     private func cancelPendingOffLock() {
-        pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel(); pendingTimer = nil
+        pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingCloudAttempts = 0; pendingTimer?.cancel(); pendingTimer = nil
         P408WidgetStore.setBgState(ready: connected && paired, updateLock: true, carLock: carLock, carRunning: carRunning, lockPending: false)
         _ = sendCmd("cancel_lock_after_stop")
     }
@@ -393,11 +429,11 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
         log("applyStatus lock=\(newLock ? 1 : 0) wasLock=\(carLock ? 1 : 0) cd=\(now() < unlockCooldownUntil ? 1 : 0)")
         if let v = parseFlag(line, "run") { newRun = v }
         if let pend = parseFlag(line, "pend"), pend, pendingOffLock { pendingAcked = true; pendingTimer?.cancel(); pendingTimer = nil }
-        if let pend = parseFlag(line, "pend"), !pend, !newLock, pendingOffLock, pendingAcked { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel() }
+        if let pend = parseFlag(line, "pend"), !pend, !newLock, pendingOffLock, pendingAcked { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingCloudAttempts = 0; pendingTimer?.cancel() }
         if newLock != carLock {
             log("lockChange \(carLock ? 1 : 0)->\(newLock ? 1 : 0) near=\(isNearNow() ? 1 : 0)")
             carLock = newLock
-            if newLock { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel(); passiveUnlocked = false; passiveWasNear = false }
+            if newLock { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingCloudAttempts = 0; pendingTimer?.cancel(); passiveUnlocked = false; passiveWasNear = false }
             else { passiveUnlocked = true; passiveWasNear = isNearNow(); leaveHoldUntil = now() + 25.0 }
         }
         carRunning = newRun
@@ -476,7 +512,7 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
             passiveUnlocked = true; passiveWasNear = isNearNow(); nearCount = 0; return
         }
         if now() < unlockCooldownUntil { return }
-        if pendingOffLock { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingTimer?.cancel() }
+        if pendingOffLock { pendingOffLock = false; pendingAcked = false; pendingAttempt = 0; pendingCloudAttempts = 0; pendingTimer?.cancel() }
         let ok = sendCmd("unlock"); nearCount = 0
         if ok {
             passiveUnlocked = true; passiveWasNear = isNearNow(); carLock = false; weakCount = 0

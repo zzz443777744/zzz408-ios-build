@@ -70,6 +70,13 @@ public final class P408Bridge: NSObject {
         let d = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
         let m = P408BluetoothManager.shared
         m.configure(mac: d["mac"] as? String ?? "", token: d["token"] as? String ?? "", pairKey: d["pairKey"] as? String ?? "", threshold: d["threshold"] as? Int ?? -75, connectTrigger: d["connectTrigger"] as? Bool ?? false, autoRetry: d["autoRetry"] as? Bool ?? true, carLock: d["carLock"] as? Bool ?? true, carRunning: d["carRunning"] as? Bool ?? false, unlocked: d["unlocked"] as? Bool ?? false, wasNear: d["wasNear"] as? Bool ?? false, pendingOffLock: d["pendingOffLock"] as? Bool ?? false, connectDelayMs: d["connectDelayMs"] as? Int ?? 0)
+        let host = d["cloudHost"] as? String ?? ""
+        let dev = d["cloudDev"] as? String ?? ""
+        let user = d["cloudUser"] as? String ?? ""
+        let pass = d["cloudPass"] as? String ?? ""
+        if !host.isEmpty && !dev.isEmpty && !user.isEmpty && !pass.isEmpty {
+            P408WidgetStore.saveMqttConfig(host: host, port: d["cloudPort"] as? Int ?? 8084, dev: dev, user: user, pass: pass, owner: d["cloudOwner"] as? String ?? "", isShare: d["cloudShare"] as? Bool ?? false)
+        }
         m.start()
         return m.getState()
     }
