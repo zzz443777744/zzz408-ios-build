@@ -63,6 +63,9 @@ final class P408BluetoothManager: NSObject, CBCentralManagerDelegate, CBPeripher
     private func isNearNow() -> Bool { let f = filteredRssi ?? lastRssi; return f >= threshold || lastRssi >= threshold }
 
     func sendPublic(_ cmd: String) -> Bool { sendCmd(cmd) }
+    func setTokenPublic(_ t: String) { token = t }
+    func getTokenPublic() -> String { token }
+    func isActivePublic() -> Bool { active }
     func unlockPublic() -> Bool { triggerUnlock(); return connected && paired }
     func getState() -> String {
         let near = isNearNow() ? 1 : 0
