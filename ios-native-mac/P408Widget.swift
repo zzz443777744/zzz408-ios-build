@@ -131,7 +131,7 @@ struct P408WidgetEntryView: View {
     var body: some View {
         let st = statusInfo
         let ms = mainState
-        VStack(spacing: compact ? 3 : 6) {
+        VStack(spacing: compact ? 4 : 8) {
             HStack(alignment: .center, spacing: 6) {
                 Link(destination: URL(string: "zzz408://widget")!) {
                     Text(s.brand)
@@ -146,18 +146,19 @@ struct P408WidgetEntryView: View {
                     .font(.system(size: compact ? 10 : 12))
                     .foregroundColor(st.1)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
 
-            HStack(alignment: .center, spacing: compact ? 5 : 8) {
+            HStack(alignment: .center, spacing: compact ? 8 : 12) {
                 Link(destination: URL(string: "zzz408://widget")!) {
                     carImage
                 }
                 .buttonStyle(.plain)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+                VStack(alignment: .leading, spacing: compact ? 2 : 3) {
                     Text(ms.0)
-                        .font(.system(size: compact ? 18 : 23, weight: .bold))
+                        .font(.system(size: compact ? 16 : 23, weight: .bold))
                         .foregroundColor(Color(hex: 0x0F172A))
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
@@ -166,10 +167,18 @@ struct P408WidgetEntryView: View {
                         .foregroundColor(ms.2)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                    metricRow(title: "电瓶", value: s.bound ? s.voltageText : "--", pct: s.bound ? Double(s.voltagePct) / 100.0 : 0, color: Color(hex: 0x22C55E))
+                    if compact {
+                        HStack(spacing: 10) {
+                            compactMetric(title: "电瓶", value: s.bound ? s.voltageText : "--", pct: s.bound ? Double(s.voltagePct) / 100.0 : 0, color: Color(hex: 0x22C55E))
+                            compactMetric(title: "信号", value: s.bound ? "\(s.signalBars)/5" : "--", pct: Double(s.signalBars) / 5.0, color: Color(hex: 0x1E9BD7))
+                        }
                         .padding(.top, compact ? 2 : 4)
-                    metricRow(title: "信号", value: s.bound ? "\(s.signalBars)/5" : "--", pct: Double(s.signalBars) / 5.0, color: Color(hex: 0x1E9BD7))
-                        .padding(.top, compact ? 2 : 4)
+                    } else {
+                        metricRow(title: "电瓶", value: s.bound ? s.voltageText : "--", pct: s.bound ? Double(s.voltagePct) / 100.0 : 0, color: Color(hex: 0x22C55E))
+                            .padding(.top, 4)
+                        metricRow(title: "信号", value: s.bound ? "\(s.signalBars)/5" : "--", pct: Double(s.signalBars) / 5.0, color: Color(hex: 0x1E9BD7))
+                            .padding(.top, 4)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -183,8 +192,8 @@ struct P408WidgetEntryView: View {
                 actionButton("trunk", "后备箱", "car.rear", highlightCmd == "trunk")
             }
         }
-        .padding(.horizontal, compact ? 2 : 4)
-        .padding(.vertical, compact ? 1 : 2)
+        .padding(.horizontal, compact ? 14 : 18)
+        .padding(.vertical, compact ? 12 : 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .modifier(P408WidgetBackground())
     }
@@ -202,6 +211,31 @@ struct P408WidgetEntryView: View {
                 .foregroundColor(Color(hex: 0x1E9BD7))
                 .padding(8)
         }
+    }
+
+    private func compactMetric(title: String, value: String, pct: Double, color: Color) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 8.5))
+                    .foregroundColor(Color(hex: 0x7B8794))
+                Spacer(minLength: 2)
+                Text(value)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(Color(hex: 0x334155))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color(hex: 0xE6ECF2))
+                    Capsule().fill(color)
+                        .frame(width: max(0, min(1, pct)) * geo.size.width)
+                }
+            }
+            .frame(height: 3)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func metricRow(title: String, value: String, pct: Double, color: Color) -> some View {
@@ -243,7 +277,7 @@ struct P408WidgetEntryView: View {
     }
 
     private func buttonLabel(_ title: String, _ icon: String, _ active: Bool) -> some View {
-        let d: CGFloat = compact ? 34 : 42
+        let d: CGFloat = compact ? 30 : 42
         return VStack(spacing: compact ? 1 : 2) {
             ZStack {
                 Circle()
@@ -252,7 +286,7 @@ struct P408WidgetEntryView: View {
                     Circle().stroke(Color.white, lineWidth: 1.5)
                 }
                 Image(systemName: icon)
-                    .font(.system(size: compact ? 16 : 20, weight: .semibold))
+                    .font(.system(size: compact ? 15 : 20, weight: .semibold))
                     .foregroundColor(.white)
             }
             .frame(width: d, height: d)
