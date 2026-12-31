@@ -1,6 +1,54 @@
 import Foundation
 import UIKit
 
+enum P408BgLog {
+    private static let key = "p408.bg.log"
+    private static let queue = DispatchQueue(label: "com.p408.bglog")
+    private static let maxBytes = 240_000
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    static func add(_ message: String) {
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !msg.isEmpty else { return }
+        let line = "[\(fmt.string(from: Date()))] \(msg)\n"
+        queue.sync {
+            let d = UserDefaults.standard
+            var cur = d.string(forKey: key) ?? ""
+            cur += line
+            if cur.utf8.count > maxBytes {
+                let data = Data(cur.utf8)
+                let tail = data.suffix(maxBytes)
+                if let text = String(data: tail, encoding: .utf8) {
+                    if let nl = text.firstIndex(of: "\n") {
+                        cur = String(text[text.index(after: nl)...])
+                    } else {
+                        cur = text
+                    }
+                } else {
+                    cur = String(decoding: tail, as: UTF8.self)
+                }
+            }
+            d.set(cur, forKey: key)
+        }
+    }
+
+    static func get() -> String {
+        queue.sync { UserDefaults.standard.string(forKey: key) ?? "" }
+    }
+
+    static func clear() {
+        queue.sync {
+            UserDefaults.standard.removeObject(forKey: key)
+            UserDefaults.standard.synchronize()
+        }
+    }
+}
+
 @objc(P408Bridge)
 public final class P408Bridge: NSObject {
     @objc public static func startWithConfig(_ json: String) -> String {
@@ -23,6 +71,17 @@ public final class P408Bridge: NSObject {
     @objc public static func lock() -> Bool { P408BluetoothManager.shared.sendPublic("lock") }
     @objc public static func lockAfterStop() -> Bool { P408BluetoothManager.shared.sendPublic("lock_after_stop") }
     @objc public static func cancelLockAfterStop() -> Bool { P408BluetoothManager.shared.sendPublic("cancel_lock_after_stop") }
+
+    // MARK: - Background passive log (JS <-> native)
+    @objc public static func appendBgLog(_ message: String) {
+        P408BgLog.add(message)
+    }
+    @objc public static func getBgLog() -> String {
+        P408BgLog.get()
+    }
+    @objc public static func clearBgLog() {
+        P408BgLog.clear()
+    }
 
     // MARK: - Widget bridge (JS -> native shared App Group state)
     @objc public static func updateWidgetState(_ json: String) {
