@@ -33,11 +33,19 @@ cat > "$WORK/Host.app/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 echo "== compile widget =="
+if [ "${MODE:-p408}" = "hello" ]; then
+xcrun swiftc -target "$TARGET" -sdk "$SDK" -parse-as-library -O \
+  -module-name ZzzWidget \
+  -o "$WORK/Widget.appex/ZzzWidget" \
+  "$(dirname "$0")/HelloWidget.swift" \
+  -framework WidgetKit -framework SwiftUI -framework UIKit -framework Foundation
+else
 xcrun swiftc -target "$TARGET" -sdk "$SDK" -parse-as-library -O \
   -module-name ZzzWidget \
   -o "$WORK/Widget.appex/ZzzWidget" \
   "$SRC/P408Widget.swift" "$SRC/P408WidgetIntent.swift" "$SRC/P408WidgetStore.swift" "$SRC/P408WidgetMQTT.swift" \
   -framework WidgetKit -framework SwiftUI -framework AppIntents -framework UIKit -framework Foundation
+fi
 cp "$SRC/WidgetInfo.plist" "$WORK/Widget.appex/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.p408.simhost.widget" "$WORK/Widget.appex/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 iPhoneSimulator" "$WORK/Widget.appex/Info.plist"
