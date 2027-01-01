@@ -88,7 +88,7 @@ final class P408MqttConnection {
     private let cfg: P408WidgetMqttConfig
     private let session: URLSession
     private let task: URLSessionWebSocketTask
-    private var rx = Data()
+    private var rx: [UInt8] = []
     private var packetId: UInt16 = 1
 
     init(cfg: P408WidgetMqttConfig) throws {
@@ -145,6 +145,8 @@ final class P408MqttConnection {
             mult *= 128
         }
         if !complete { return nil }
+        // Protect against malformed/oversized remaining length before waiting for more bytes.
+        if rem > 1_048_576 { rx.removeAll(keepingCapacity: true); return nil }
         let total = idx + rem
         if rx.count < total { return nil }
         let first = rx[0]
@@ -161,8 +163,8 @@ final class P408MqttConnection {
             if remain <= 0 { throw P408WidgetMqttError.timeout }
             let msg = try await p408WithTimeout(remain) { [self] in try await self.readMessage() }
             switch msg {
-            case .data(let d): rx.append(d)
-            case .string(let s): rx.append(Data(s.utf8))
+            case .data(let d): rx.append(contentsOf: d)
+            case .string(let s): rx.append(contentsOf: Array(s.utf8))
             @unknown default: break
             }
         }
